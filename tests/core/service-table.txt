@@ -1,0 +1,122 @@
+service absent no this none nothing none nothing prompt no none: exit 0, plist current, loaded the new job, Pi uses the service
+service absent no this ends nothing none nothing prompt no none: exit 0, plist current, loaded the new job, Pi uses the service
+service absent no this outlasts nothing none nothing prompt no none: exit 1, plist absent, loaded nothing, Pi starts an endpoint on demand
+service absent not-matching this none nothing none nothing prompt no none: exit 1, plist absent, loaded the old job, Pi starts an endpoint beside a loaded job, disk unchanged
+service absent not-matching this ends nothing none nothing prompt no none: exit 1, plist absent, loaded the old job, Pi starts an endpoint beside a loaded job, disk unchanged
+service absent not-matching this outlasts nothing none nothing prompt no none: exit 1, plist absent, loaded the old job, Pi starts an endpoint beside a loaded job, disk unchanged
+service same no this none nothing none nothing prompt no none: exit 0, plist current, loaded the new job, Pi uses the service
+service same no this ends nothing none nothing prompt no none: exit 0, plist current, loaded the new job, Pi uses the service
+service same no this outlasts nothing none nothing prompt no none: exit 1, plist absent, loaded nothing, Pi starts an endpoint on demand
+service same no another none nothing none nothing prompt no none: exit 1, plist old, loaded nothing, Pi refuses: another checkout's service holds the port, disk unchanged
+service same no another ends nothing none nothing prompt no none: exit 1, plist old, loaded nothing, Pi refuses: another checkout's service holds the port, disk unchanged
+service same no another outlasts nothing none nothing prompt no none: exit 1, plist old, loaded nothing, Pi refuses: another checkout's service holds the port, disk unchanged
+service same matching this none nothing none nothing prompt no none: exit 0, plist current, loaded the old job, Pi uses the service, disk unchanged
+service same matching this ends nothing none nothing prompt no none: exit 0, plist current, loaded the old job, Pi uses the service, disk unchanged
+service same matching this outlasts nothing none nothing prompt no none: exit 0, plist current, loaded the old job, Pi uses the service, disk unchanged
+service same matching another none nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi refuses: another checkout's service holds the port, disk unchanged
+service same matching another ends nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi refuses: another checkout's service holds the port, disk unchanged
+service same matching another outlasts nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi refuses: another checkout's service holds the port, disk unchanged
+service same not-matching this none nothing none nothing prompt no none: exit 1, plist current, loaded the old job, Pi uses a job that runs other arguments than its plist, disk unchanged
+service same not-matching this ends nothing none nothing prompt no none: exit 1, plist current, loaded the old job, Pi uses a job that runs other arguments than its plist, disk unchanged
+service same not-matching this outlasts nothing none nothing prompt no none: exit 1, plist current, loaded the old job, Pi uses a job that runs other arguments than its plist, disk unchanged
+service same not-matching another none nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi refuses: another checkout's service holds the port, disk unchanged
+service same not-matching another ends nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi refuses: another checkout's service holds the port, disk unchanged
+service same not-matching another outlasts nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi refuses: another checkout's service holds the port, disk unchanged
+service different no this none nothing none nothing prompt no none: exit 0, plist current, loaded the new job, Pi uses the service
+service different no this ends nothing none nothing prompt no none: exit 0, plist current, loaded the new job, Pi uses the service
+service different no this outlasts nothing none nothing prompt no none: exit 1, plist absent, loaded nothing, Pi starts an endpoint on demand
+service different no another none nothing none nothing prompt no none: exit 1, plist old, loaded nothing, Pi starts an endpoint on demand, disk unchanged
+service different no another ends nothing none nothing prompt no none: exit 1, plist old, loaded nothing, Pi starts an endpoint on demand, disk unchanged
+service different no another outlasts nothing none nothing prompt no none: exit 1, plist old, loaded nothing, Pi starts an endpoint on demand, disk unchanged
+service different matching this none nothing none nothing prompt no none: exit 0, plist current, loaded the new job, Pi uses the service
+service different matching this ends nothing none nothing prompt no none: exit 0, plist current, loaded the new job, Pi uses the service
+service different matching this outlasts nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi uses the service
+service different matching another none nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi starts an endpoint on demand, disk unchanged
+service different matching another ends nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi starts an endpoint on demand, disk unchanged
+service different matching another outlasts nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi starts an endpoint on demand, disk unchanged
+service different not-matching this none nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi uses a job that runs other arguments than its plist, disk unchanged
+service different not-matching this ends nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi uses a job that runs other arguments than its plist, disk unchanged
+service different not-matching this outlasts nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi uses a job that runs other arguments than its plist, disk unchanged
+service different not-matching another none nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi starts an endpoint on demand, disk unchanged
+service different not-matching another ends nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi starts an endpoint on demand, disk unchanged
+service different not-matching another outlasts nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi starts an endpoint on demand, disk unchanged
+revert absent no this none nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand, disk unchanged
+revert absent no this ends nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand, disk unchanged
+revert absent no this outlasts nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand, disk unchanged
+revert absent not-matching this none nothing none nothing prompt no none: exit 1, plist absent, loaded the old job, Pi starts an endpoint beside a loaded job, disk unchanged
+revert absent not-matching this ends nothing none nothing prompt no none: exit 1, plist absent, loaded the old job, Pi starts an endpoint beside a loaded job, disk unchanged
+revert absent not-matching this outlasts nothing none nothing prompt no none: exit 1, plist absent, loaded the old job, Pi starts an endpoint beside a loaded job, disk unchanged
+revert same no this none nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand
+revert same no this ends nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand
+revert same no this outlasts nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand
+revert same no another none nothing none nothing prompt no none: exit 1, plist old, loaded nothing, Pi refuses: another checkout's service holds the port, disk unchanged
+revert same no another ends nothing none nothing prompt no none: exit 1, plist old, loaded nothing, Pi refuses: another checkout's service holds the port, disk unchanged
+revert same no another outlasts nothing none nothing prompt no none: exit 1, plist old, loaded nothing, Pi refuses: another checkout's service holds the port, disk unchanged
+revert same matching this none nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand
+revert same matching this ends nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand
+revert same matching this outlasts nothing none nothing prompt no none: exit 1, plist current, loaded the old job, Pi uses the service
+revert same matching another none nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi refuses: another checkout's service holds the port, disk unchanged
+revert same matching another ends nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi refuses: another checkout's service holds the port, disk unchanged
+revert same matching another outlasts nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi refuses: another checkout's service holds the port, disk unchanged
+revert same not-matching this none nothing none nothing prompt no none: exit 1, plist current, loaded the old job, Pi uses a job that runs other arguments than its plist, disk unchanged
+revert same not-matching this ends nothing none nothing prompt no none: exit 1, plist current, loaded the old job, Pi uses a job that runs other arguments than its plist, disk unchanged
+revert same not-matching this outlasts nothing none nothing prompt no none: exit 1, plist current, loaded the old job, Pi uses a job that runs other arguments than its plist, disk unchanged
+revert same not-matching another none nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi refuses: another checkout's service holds the port, disk unchanged
+revert same not-matching another ends nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi refuses: another checkout's service holds the port, disk unchanged
+revert same not-matching another outlasts nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi refuses: another checkout's service holds the port, disk unchanged
+revert different no this none nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand
+revert different no this ends nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand
+revert different no this outlasts nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand
+revert different no another none nothing none nothing prompt no none: exit 1, plist old, loaded nothing, Pi starts an endpoint on demand, disk unchanged
+revert different no another ends nothing none nothing prompt no none: exit 1, plist old, loaded nothing, Pi starts an endpoint on demand, disk unchanged
+revert different no another outlasts nothing none nothing prompt no none: exit 1, plist old, loaded nothing, Pi starts an endpoint on demand, disk unchanged
+revert different matching this none nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand
+revert different matching this ends nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand
+revert different matching this outlasts nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi uses the service
+revert different matching another none nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi starts an endpoint on demand, disk unchanged
+revert different matching another ends nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi starts an endpoint on demand, disk unchanged
+revert different matching another outlasts nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi starts an endpoint on demand, disk unchanged
+revert different not-matching this none nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi uses a job that runs other arguments than its plist, disk unchanged
+revert different not-matching this ends nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi uses a job that runs other arguments than its plist, disk unchanged
+revert different not-matching this outlasts nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi uses a job that runs other arguments than its plist, disk unchanged
+revert different not-matching another none nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi starts an endpoint on demand, disk unchanged
+revert different not-matching another ends nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi starts an endpoint on demand, disk unchanged
+revert different not-matching another outlasts nothing none nothing prompt no none: exit 1, plist old, loaded the old job, Pi starts an endpoint on demand, disk unchanged
+service same matching this none bootout none nothing prompt no none: exit 0, plist current, loaded the old job, Pi uses the service, disk unchanged
+service different matching this none bootout none nothing prompt no none: exit 1, plist old, loaded the old job, Pi uses the service
+revert same matching this none bootout none nothing prompt no none: exit 1, plist current, loaded the old job, Pi uses the service
+revert different matching this none bootout none nothing prompt no none: exit 1, plist old, loaded the old job, Pi uses the service
+service absent no this none bootstrap none nothing prompt no none: exit 1, plist absent, loaded nothing, Pi starts an endpoint on demand
+service same no this none bootstrap none nothing prompt no none: exit 1, plist absent, loaded nothing, Pi starts an endpoint on demand
+service same matching this none bootstrap none nothing prompt no none: exit 0, plist current, loaded the old job, Pi uses the service, disk unchanged
+service different no this none bootstrap none nothing prompt no none: exit 1, plist absent, loaded nothing, Pi starts an endpoint on demand
+service different matching this none bootstrap none nothing prompt no none: exit 1, plist absent, loaded nothing, Pi starts an endpoint on demand
+service different matching this ends nothing drain nothing prompt no none: exit 0, plist current, loaded the new job, Pi uses the service, second setup refused: another setup is changing the service
+service different matching this ends nothing bootout nothing prompt no none: exit 0, plist current, loaded the new job, Pi uses the service, second setup refused: another setup is changing the service
+service different matching this ends nothing bootstrap nothing prompt no none: exit 0, plist current, loaded the new job, Pi uses the service, second setup refused: another setup is changing the service
+revert same matching this ends nothing drain nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand, second setup refused: another setup is changing the service
+revert same matching this ends nothing bootout nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand, second setup refused: another setup is changing the service
+service absent no this ends nothing drain nothing prompt no none: exit 0, plist current, loaded the new job, Pi uses the service, second setup refused: another setup is changing the service
+service different matching this none nothing none nothing late no none: exit 0, plist current, loaded the new job, Pi uses the service
+service moved matching this none nothing none nothing late no none: exit 0, plist current, loaded the new job, Pi uses the service
+service different matching this none nothing none nothing never no none: exit 1, plist old, loaded the old job, Pi uses the service
+service moved matching this none nothing none nothing never no none: exit 1, plist old, loaded the old job, Pi uses the service
+revert same matching this none nothing none nothing late no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand
+revert same matching this none nothing none nothing never no none: exit 1, plist current, loaded the old job, Pi uses the service
+service different matching this ends nothing none nothing replaces no none: exit 0, plist current, loaded the new job, Pi uses the service
+revert same matching this ends nothing none nothing replaces no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand
+service different matching this none nothing none nothing prompt after-bootout none: exit -9, plist old, loaded nothing, Pi starts an endpoint on demand, window starts an endpoint on demand
+service different matching this none nothing none nothing prompt bootstrap none: exit -9, plist current, loaded nothing, Pi starts an endpoint on demand, window starts an endpoint on demand
+revert same matching this none nothing none nothing prompt after-bootout none: exit -9, plist current, loaded nothing, Pi starts an endpoint on demand, window starts an endpoint on demand
+service different matching this none nothing none nothing prompt no after-bootout: exit 0, plist current, loaded the new job, Pi uses the service, window began while setup ran, then uses the service
+service different matching this none nothing none nothing prompt no bootstrap: exit 0, plist current, loaded the new job, Pi uses the service, window began while setup ran, then uses the service
+service absent no this none nothing none nothing prompt no bootstrap: exit 0, plist current, loaded the new job, Pi uses the service, window began while setup ran, then uses the service
+revert same matching this none nothing none nothing prompt no after-bootout: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand, window began while setup ran, then starts an endpoint on demand
+service different matching this none nothing none start prompt no none: exit 1, plist old, loaded the old job, Pi uses the service, disk unchanged
+service absent no this none nothing none start prompt no none: exit 1, plist absent, loaded nothing, Pi starts an endpoint on demand, disk unchanged
+service different matching this none nothing none state prompt no none: exit 1, plist old, loaded the old job, Pi uses the service, disk unchanged
+service absent no this none nothing none state prompt no none: exit 1, plist absent, loaded nothing, Pi starts an endpoint on demand, disk unchanged
+service different matching this none nothing none lock prompt no none: exit 1, plist old, loaded the old job, Pi uses the service, disk unchanged
+service absent no this none nothing none lock prompt no none: exit 1, plist absent, loaded nothing, Pi starts an endpoint on demand, disk unchanged
+uninstall different matching this none nothing none nothing prompt no none: exit 0, plist absent, loaded nothing, Pi starts an endpoint on demand, state folder removed
+uninstall different matching another none nothing none nothing prompt no none: exit 0, plist old, loaded the old job, Pi starts an endpoint on demand, state folder kept

@@ -1,0 +1,5 @@
+# Paths Semgrep skips when script/check scans the whole repository. This file replaces Semgrep's built-in
+# ignore list, which would skip tests/. Installed dependencies and caches are not this repository's code.
+node_modules/
+.mypy_cache/
+.ruff_cache/

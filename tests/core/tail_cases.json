@@ -1,0 +1,236 @@
+{
+  "about": "Chunk sequences for the standard-error tail (provider_core.Tail): each row's chunks arrive in order into a tail of `cap` characters; `kept` is the exact tail afterwards (scrubbed lines, then the text not yet judged), `dropping` whether it is discarding the rest of a dropped line, `sealed` whether it dropped an open credential and everything after it, and no `neverKept` text may be in it. ${MARK} stands for credential_shapes.MARK.",
+  "cases": [
+    {
+      "name": "one chunk under the cap, a credential's line kept whole",
+      "cap": 40,
+      "chunks": [
+        "warn: Bearer ${MARK}ab\n"
+      ],
+      "kept": "warn: Bearer ${MARK}ab\n",
+      "neverKept": [],
+      "dropping": false,
+      "sealed": false
+    },
+    {
+      "name": "one chunk over the cap, the credential scrubbed before the cut",
+      "cap": 40,
+      "chunks": [
+        "fatal: Bearer ${MARK}abcdef\nyyyyyyyyyyyyyyyyyyyy\n",
+        "zzzzz\n"
+      ],
+      "kept": "yyyyyyyyyyyyyyyyyyyy\nzzzzz\n",
+      "neverKept": [
+        "${MARK}",
+        "abcdef"
+      ],
+      "dropping": false,
+      "sealed": false
+    },
+    {
+      "name": "two chunks, a long unfinished line dropped and its continuation discarded",
+      "cap": 40,
+      "chunks": [
+        "note: pppppppppppppppppppppppppppppppppppppppp Bearer Zq9X",
+        "w7Vbcdefgh\n",
+        "next\n"
+      ],
+      "kept": "next\n",
+      "neverKept": [
+        "w7Vb",
+        "cdefgh"
+      ],
+      "dropping": false,
+      "sealed": false
+    },
+    {
+      "name": "three chunks, the continuation runs across two chunks",
+      "cap": 40,
+      "chunks": [
+        "note: pppppppppppppppppppppppppppppppppppppppp token=Zq9",
+        "Xw7",
+        "Vbtail\nafter\n"
+      ],
+      "kept": "after\n",
+      "neverKept": [
+        "Xw7Vb",
+        "tail"
+      ],
+      "dropping": false,
+      "sealed": false
+    },
+    {
+      "name": "many chunks, one long line crossing the cap, then a newline",
+      "cap": 40,
+      "chunks": [
+        "start ",
+        "Bearer ",
+        "Zq9X",
+        "w7Vb",
+        "aaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbb",
+        "cccccccccc",
+        "tail-of-line\n",
+        "after\n"
+      ],
+      "kept": "after\n",
+      "neverKept": [
+        "w7Vb",
+        "aaaa",
+        "bbbb",
+        "cccc",
+        "tail-of-line"
+      ],
+      "dropping": false,
+      "sealed": false
+    },
+    {
+      "name": "a credential split across chunks inside one line, scrubbed once the line ends",
+      "cap": 40,
+      "chunks": [
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+        "auth: Bea",
+        "rer Zq9Xw",
+        "7Vbq\n",
+        "more\n"
+      ],
+      "kept": "auth: Bearer ${MARK}q\nmore\n",
+      "neverKept": [],
+      "dropping": false,
+      "sealed": false
+    },
+    {
+      "name": "a value in double quotes across lines, the cut after its first line",
+      "cap": 40,
+      "chunks": [
+        "yyyyyyyyyyyyyyyyyyyy\n",
+        "password=\"first\n",
+        "${MARK}second\"\n",
+        "line three\n",
+        "four\n"
+      ],
+      "kept": "password=[redacted]\nline three\nfour\n",
+      "neverKept": [
+        "${MARK}",
+        "second"
+      ],
+      "dropping": false,
+      "sealed": false
+    },
+    {
+      "name": "a value in single quotes across lines, opened just before the cut",
+      "cap": 40,
+      "chunks": [
+        "zzzzzzzzzzzzzzzzzzzzzzzzz\n",
+        "token='a\n",
+        "${MARK}'\n",
+        "xxxxxxxxxxxxxxx\n",
+        "next\n"
+      ],
+      "kept": "token=[redacted]\nxxxxxxxxxxxxxxx\nnext\n",
+      "neverKept": [
+        "${MARK}"
+      ],
+      "dropping": false,
+      "sealed": false
+    },
+    {
+      "name": "a bearer value on the line after its word",
+      "cap": 30,
+      "chunks": [
+        "noise\nwarn: Bearer\n",
+        "${MARK}abc\n",
+        "later line one\n",
+        "end\n"
+      ],
+      "kept": "later line one\nend\n",
+      "neverKept": [
+        "${MARK}"
+      ],
+      "dropping": false,
+      "sealed": false
+    },
+    {
+      "name": "a quoted value still open is kept raw until it closes",
+      "cap": 60,
+      "chunks": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        "secret=\"one\n",
+        "two-${MARK}\n",
+        "three\"\n",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+      ],
+      "kept": "secret=[redacted]\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+      "neverKept": [
+        "${MARK}"
+      ],
+      "dropping": false,
+      "sealed": false
+    },
+    {
+      "name": "an open value longer than the tail allows seals it",
+      "cap": 40,
+      "chunks": [
+        "password=\"open\n",
+        "${MARK}\n",
+        "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\n",
+        "after\n",
+        "more\n"
+      ],
+      "kept": "",
+      "neverKept": [
+        "${MARK}",
+        "after"
+      ],
+      "dropping": false,
+      "sealed": true
+    },
+    {
+      "name": "a credential opening in the rest of a line being dropped seals the tail",
+      "cap": 40,
+      "chunks": [
+        "ok\n",
+        "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww cli whi",
+        "le: secret='first\n",
+        "${MARK}'\n",
+        "after\n"
+      ],
+      "kept": "ok\n",
+      "neverKept": [
+        "${MARK}",
+        "after"
+      ],
+      "dropping": false,
+      "sealed": true
+    },
+    {
+      "name": "a long unfinished last line leaves the tail dropping",
+      "cap": 20,
+      "chunks": [
+        "ok\n",
+        "Bearer ${MARK}xxxxxxxxxxxxxxxxxxxx"
+      ],
+      "kept": "ok\n",
+      "neverKept": [
+        "${MARK}"
+      ],
+      "dropping": true,
+      "sealed": false
+    },
+    {
+      "name": "a credential before the cap, pushed out by later lines",
+      "cap": 30,
+      "chunks": [
+        "auth: Bearer ${MARK}x\n",
+        "later line number 1\n",
+        "later line number 2\n"
+      ],
+      "kept": "later line number 2\n",
+      "neverKept": [
+        "${MARK}"
+      ],
+      "dropping": false,
+      "sealed": false
+    }
+  ]
+}

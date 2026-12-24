@@ -1,0 +1,18 @@
+#!/bin/sh
+# script/check-leftovers FOLDER: fails, naming each entry, when FOLDER holds anything. script/test runs it on the
+# temporary folder it gave the tests, so a test that leaves a file or folder behind fails the run. A folder that
+# cannot be listed fails too: what the tests left is then unknown.
+set -u
+if [ "$#" -ne 1 ]; then
+  echo "usage: script/check-leftovers FOLDER" >&2
+  exit 2
+fi
+if ! left="$(ls -A "$1")"; then
+  echo "test: $1 could not be listed, so what the tests left there is unknown" >&2
+  exit 1
+fi
+if [ -n "$left" ]; then
+  echo "test: the tests left these in their temporary folder ($1):" >&2
+  printf '%s\n' "$left" | sed 's/^/  /' >&2
+  exit 1
+fi

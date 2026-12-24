@@ -1,0 +1,6 @@
+{
+  // Strict checking for the JavaScript modules: the tests and the scripts the package ships.
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "allowJs": true, "checkJs": true, "noImplicitAny": true },
+  "include": ["tests/**/*.mjs", "endpoint/**/*.mjs", "script/**/*.mjs", "script/**/*.cjs"]
+}

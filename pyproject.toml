@@ -1,0 +1,43 @@
+# Settings for the Python checks. The endpoint uses only the Python standard library, so this file declares no
+# dependencies. script/check runs Ruff, mypy and Bandit pinned through uv.
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+extend-include = ["script/core-digest", "script/bench", "script/test-plan-write", "script/test-pool"]
+
+[tool.ruff.format]
+# script/test-pool is the standard test kit's Python pool, kept byte-identical to its canonical copy, so it is
+# checked with the kit's own settings, not reformatted here.
+exclude = ["script/test-pool"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "PL"]
+
+[tool.ruff.lint.per-file-ignores]
+# Pylint's size counts (branches, statements, returns, arguments) and magic-value comparisons are off only in the
+# files below. The endpoint's stream pump, request router, stream parser and MCP loop are each one state machine
+# over one response or stream; splitting them to meet a count would spread that state across functions without
+# making a branch easier to check. Their numeric comparisons are protocol values (window minutes, byte limits,
+# argument counts) named where they are read.
+"endpoint/core/provider_core.py" = ["PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917", "PLR2004"]
+"endpoint/core/provider_mcp.py" = ["PLR0912", "PLR0915", "PLR2004"]
+"endpoint/claude_connector.py" = ["PLR0911", "PLR0912", "PLR0915", "PLR2004"]
+# The benchmark's bridge arm takes each measured setting as its own argument.
+"script/bench" = ["PLR0913", "PLR0915", "PLR0917"]
+# The tests run programs with list arguments, use temporary folders, use assert to narrow types, compare with
+# literal expected values, and give helpers keyword options.
+"tests/**" = ["S101", "S603", "S607", "S108", "PLR0913", "PLR0915", "PLR2004"]
+# The standard test kit's Python pool: the rules the kit's checker settings leave off for it, since it runs on
+# Python 3.9 and is kept byte-identical to its canonical copy.
+"script/test-pool" = [
+  "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR2004", "RUF001", "RUF005",
+  "S603", "S607", "SIM102", "SIM105", "UP006", "UP012", "UP015", "UP035", "UP045",
+]
+
+[tool.mypy]
+strict = true
+# The endpoint runs on Python 3.9, the python3 macOS provides. mypy checks against 3.10, the oldest version it
+# supports, so the macOS CI job runs the tests on the system python3 to catch anything newer than 3.9.
+python_version = "3.10"
+# The endpoint runs as a script that puts its own folder and core/ on the import path, so mypy looks there too.
+mypy_path = "endpoint/core:endpoint"

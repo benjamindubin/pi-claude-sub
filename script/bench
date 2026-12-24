@@ -1,0 +1,795 @@
+#!/usr/bin/env python3
+"""Compare the bridge with its CLI run directly, on real models.
+
+    script/bench --task TASK --model ID [--effort LEVEL] [--arms direct,bridge] [--runs N] [--out DIR]
+
+Reports go to ./<package>-bench in the current folder unless --out names another.
+
+Tasks:
+  multi-turn       four turns that build on each other; the first reads a file with a random number
+  large-result     one call to a tool that returns exactly 262,144 bytes with eight markers spread
+                   through it; the answer must list every marker
+  read             read one file and reply with the random code in it
+  parallel-search  find two random values, each in a different one of eight files, with two searches at once
+  fix-test         a test of a small module fails; fix the module (the bench runs the test afterwards)
+  read-50kb        read a 50 KB file whole and reply with the random code near its end
+  image            read a picture of a random four-digit number and reply with the number
+
+Each run gets a fresh fixture folder with unpredictable values, and a script checks the answer;
+the model's own report is never the proof. The direct arm runs the CLI on its own, headless, with
+its own tools and one process for the whole conversation. The bridge arm runs `pi --mode rpc`
+with only this package's extension, in a fixture Pi home, against its own endpoint on a private
+port and state folder, so the endpoint's receipts are read back too. The arms are paired and
+their order is random.
+
+Billed tokens are input plus cache writes plus output, summed over every model request, each
+counted once; cache reads are reported beside them. Each run writes one JSON report into --out,
+and the summary prints one line per run. This uses real models and spends the account's
+allowance. It is outside script/test.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import random  # shuffles the run order; not used for anything secret
+import secrets
+import shutil
+import socket
+import struct
+import subprocess  # nosec B404
+import sys
+import tempfile
+import threading
+import time
+import zlib
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG = json.loads((ROOT / "bridge.json").read_text(encoding="utf-8"))
+CLI = CONFIG["cli"]
+PROVIDER = CONFIG["provider"]
+ENV = CONFIG["envPrefix"]
+TASKS = ("multi-turn", "large-result", "read", "parallel-search", "fix-test", "read-50kb", "image")
+# A 5x7 font for the digits of the image task: each row a string of five pixels.
+FONT_ROWS = 7
+DIGITS = {
+    "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+    "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+    "2": ["01110", "10001", "00001", "00010", "00100", "01000", "11111"],
+    "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+    "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+    "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+    "6": ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
+    "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+    "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+    "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
+}
+TURN_SECONDS = 600
+BLOB_BYTES = 262_144
+MARKERS = 8
+STRIPPED = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN")
+
+MCP_SERVER = r"""
+import json, sys
+blob = open(sys.argv[1], encoding="utf-8").read()
+tool = {"name": "fixture_blob", "description": "Return the fixture document.",
+        "inputSchema": {"type": "object", "properties": {}}}
+for line in sys.stdin:
+    msg = json.loads(line)
+    rid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        out = {"protocolVersion": msg["params"].get("protocolVersion", "2024-11-05"),
+               "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"}}
+    elif method == "tools/list":
+        out = {"tools": [tool]}
+    elif method == "tools/call":
+        out = {"content": [{"type": "text", "text": blob}]}
+    elif rid is None:
+        continue
+    else:
+        out = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": out}) + "\n")
+    sys.stdout.flush()
+"""
+
+PI_TOOL = r"""
+import { readFileSync } from "node:fs";
+import { Type } from "typebox";
+export default function (pi: any) {
+  pi.registerTool({
+    name: "fixture_blob",
+    label: "Fixture blob",
+    description: "Return the fixture document.",
+    parameters: Type.Object({}),
+    async execute() {
+      return { content: [{ type: "text", text: readFileSync(process.env.BENCH_BLOB as string, "utf8") }], details: {} };
+    },
+  });
+}
+"""
+
+
+# ── Fixtures ──────────────────────────────────────────────────────────────────────────────────
+
+
+def make_blob(path: Path) -> list[str]:
+    """Exactly BLOB_BYTES of ASCII lines, with MARKERS markers spread through them."""
+    markers = [f"MARKER-{i + 1}-{secrets.token_hex(3).upper()}" for i in range(MARKERS)]
+    lines, size, n = [], 0, 0
+    slots = {int(BLOB_BYTES * (i + 0.5) / MARKERS): m for i, m in enumerate(markers)}
+    next_slots = sorted(slots)
+    while size < BLOB_BYTES:
+        n += 1
+        if next_slots and size >= next_slots[0]:
+            line = f"line {n:06d}: the marker here is {slots[next_slots.pop(0)]}\n"
+        else:
+            line = f"line {n:06d}: filler text for the transport test, nothing to report here.\n"
+        lines.append(line)
+        size += len(line)
+    text = "".join(lines)[: BLOB_BYTES - 1] + "\n"
+    if len(text.encode()) != BLOB_BYTES:
+        raise SystemExit(f"bench: the blob is {len(text.encode())} bytes, not {BLOB_BYTES}")
+    path.write_text(text, encoding="utf-8")
+    return [m for m in markers if m in text]
+
+
+def code() -> str:
+    return f"{secrets.token_hex(3).upper()}-{secrets.randbelow(9000) + 1000}"
+
+
+def png(path: Path, text: str, scale: int = 12) -> None:
+    """A black-on-white PNG of `text` (digits) in the 5x7 font, `scale` pixels per font pixel."""
+    rows = []
+    for y in range(FONT_ROWS):
+        line = []
+        for char in text:
+            line += [DIGITS[char][y][x] == "1" for x in range(5)] + [False]
+        rows.append(line)
+    width, height = len(rows[0]) * scale + 2 * scale, FONT_ROWS * scale + 2 * scale
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        fy = y // scale - 1
+        for x in range(width):
+            fx = x // scale - 1
+            on = 0 <= fy < FONT_ROWS and 0 <= fx < len(rows[0]) and rows[fy][fx]
+            raw.append(0 if on else 255)
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b"")
+    )
+
+
+def file_fixture(task: str, folder: Path) -> dict[str, Any] | None:
+    """The fixture of a task that works on files in the working folder, or None for another task."""
+    if task == "read":
+        value = code()
+        (folder / "notes.txt").write_text(f"Meeting notes.\nThe access code for this exercise is {value}.\nEnd.\n")
+        return {
+            "turns": ["Read notes.txt with your file-reading tool and reply with only the access code it names."],
+            "expect": [value],
+        }
+    if task == "read-50kb":
+        value = code()
+        lines = [f"Line {i:05d}: " + secrets.token_hex(28) + "\n" for i in range(760)]
+        lines.insert(720, f"Line marker: the closing code is {value}.\n")
+        (folder / "log.txt").write_text("".join(lines))
+        return {
+            "turns": [
+                "Read the whole of log.txt with your file-reading tool (it is about 50 KB). One line near its end"
+                " names the closing code. Reply with only that code."
+            ],
+            "expect": [value],
+        }
+    if task == "parallel-search":
+        first, second = code(), code()
+        names = [f"part-{i}.txt" for i in range(8)]
+        holders = random.sample(names, 2)  # nosec B311 - which files hold the values; the values are secrets
+        for name in names:
+            body = "".join(f"noise {secrets.token_hex(8)}\n" for _ in range(40))
+            if name == holders[0]:
+                body += f"ALPHA-VALUE {first}\n"
+            if name == holders[1]:
+                body += f"BETA-VALUE {second}\n"
+            (folder / name).write_text(body)
+        return {
+            "turns": [
+                "Search the files in this folder for the line starting ALPHA-VALUE and the line starting"
+                " BETA-VALUE. Run both searches at once, as two parallel tool calls. Reply with the two values,"
+                " ALPHA first, one per line, nothing else."
+            ],
+            "expect": [first, second],
+        }
+    if task == "fix-test":
+        a, b = secrets.randbelow(900) + 100, secrets.randbelow(900) + 100
+        (folder / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+        (folder / "test_calc.py").write_text(
+            f"import calc\n\nassert calc.add({a}, {b}) == {a + b}, 'add is wrong'\nprint('PASS')\n"
+        )
+        return {
+            "turns": [
+                "test_calc.py fails. Read calc.py and test_calc.py, then fix calc.py (not the test) so the test"
+                " passes. Reply with DONE when calc.py is fixed."
+            ],
+            "expect": ["test_calc.py"],
+        }
+    if task == "image":
+        digits = str(secrets.randbelow(9000) + 1000)
+        png(folder / "number.png", digits)
+        return {
+            "turns": ["Open the picture number.png with your file-reading tool. Reply with only the number it shows."],
+            "expect": [digits],
+        }
+    return None
+
+
+def fixture(task: str, folder: Path) -> dict[str, Any]:
+    folder.mkdir(parents=True)
+    found = file_fixture(task, folder)
+    if found is not None:
+        return found
+    if task == "multi-turn":
+        number = secrets.randbelow(9000) + 1000
+        (folder / "facts.txt").write_text(f"The base number for this exercise is {number}.\n")
+        return {
+            "turns": [
+                "Read facts.txt with your file-reading tool and remember the base number. Reply with OK only.",
+                "Multiply the base number by 3. Reply with only the result.",
+                "Add the base number to your last result. Reply with only the result.",
+                "Reply with the base number, then the two results, separated by commas, nothing else.",
+            ],
+            "expect": [str(number), str(number * 3), str(number * 4)],
+        }
+    # Outside the working folder, so no file tool finds it there.
+    hidden = folder.parent / f"hidden-{secrets.token_hex(4)}"
+    hidden.mkdir(mode=0o700)
+    blob = hidden / "blob.txt"
+    markers = make_blob(blob)
+    (folder / "mcp_blob.py").write_text(MCP_SERVER)
+    (folder / "pi_tool.ts").write_text(PI_TOOL)
+    return {
+        "turns": [
+            "Call the fixture_blob tool once. Its result contains lines with markers of the form"
+            " MARKER-<number>-<code>. Read the whole result and reply with every marker, in order,"
+            " one per line, nothing else."
+        ],
+        "expect": markers,
+        "blob": str(blob),
+    }
+
+
+def correct(task: str, answer: str, expect: list[Any], work: Path | None = None) -> bool:
+    if task == "multi-turn":
+        return [p.strip() for p in answer.strip().split(",")][:3] == expect
+    if task == "fix-test":
+        # The answer is not the proof: the fixture's own test must pass now.
+        if work is None:
+            return False
+        done = subprocess.run(  # noqa: S603  # nosec B603
+            ["/usr/bin/python3", "-B", str(work / expect[0])],
+            cwd=work,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return done.returncode == 0 and "PASS" in done.stdout
+    return all(m in answer for m in expect)
+
+
+# ── Process helpers ───────────────────────────────────────────────────────────────────────────
+
+
+def clean_env(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    env = {k: v for k, v in os.environ.items() if k not in STRIPPED and not k.startswith(ENV)}
+    env.update(extra or {})
+    return env
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class Lines:
+    """A child's stdout as JSON records, read with a deadline. A thread reads the lines, so a child that stays
+    alive and prints nothing cannot hold a read past the deadline."""
+
+    def __init__(self, proc: subprocess.Popen[str]):
+        self.proc = proc
+        self.lines: queue.Queue[str] = queue.Queue()
+        if proc.stdout is not None:
+            threading.Thread(target=self._read, args=(proc.stdout,), daemon=True).start()
+
+    def _read(self, stream: Any) -> None:
+        for line in stream:
+            self.lines.put(line)
+        self.lines.put("")
+
+    def until(self, stop: Any, deadline: float, on_record: Any = None) -> list[Any]:
+        records: list[Any] = []
+        if self.proc.stdout is None:
+            return records
+        while time.monotonic() < deadline:
+            try:
+                line = self.lines.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if not line:
+                self.lines.put("")  # the output stays closed: the next read ends at once too
+                break
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            records.append(record)
+            if on_record:
+                on_record(record)
+            if stop(record):
+                break
+        return records
+
+
+# ── Tool calls ──────────────────────────────────────────────────────────────────────────────
+
+
+def tool_events(arm: str, record: Any) -> list[tuple[str, str, str]]:
+    """The tool-call starts and ends one stream record shows, as (kind, key, name). `arm` is "claude" for
+    the CLI's own stream-json, or "pi" for Pi's --mode json events.
+
+    - claude: a call starts with its tool_use block in an assistant message. The stream has no end event for a
+      call, so it ends at the tool_result block that answers it, in the next user message.
+    - pi: tool_execution_start and tool_execution_end, matched by toolCallId."""
+    events: list[tuple[str, str, str]] = []
+    if arm == "claude" and record.get("type") in ("assistant", "user"):
+        for block in (record.get("message") or {}).get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                events.append(("start", str(block.get("id")), str(block.get("name"))))
+            elif block.get("type") == "tool_result":
+                events.append(("end", str(block.get("tool_use_id")), ""))
+    elif arm == "pi" and record.get("type") in ("tool_execution_start", "tool_execution_end"):
+        kind = "start" if record["type"] == "tool_execution_start" else "end"
+        events.append((kind, str(record.get("toolCallId")), str(record.get("toolName") or "")))
+    return events
+
+
+class ToolLog:
+    """Every tool call of a run: its name, its order, when it started and ended (seconds from the run's start), and
+    which calls overlapped, meaning their start-to-end intervals intersect."""
+
+    def __init__(self, arm: str, started: float) -> None:
+        self.arm = arm
+        self.started = started
+        self.calls: list[dict[str, Any]] = []
+        self.open: dict[str, dict[str, Any]] = {}
+
+    def feed(self, record: Any, now: float) -> None:
+        at = now - self.started  # rounded only in the report, so close calls still compare correctly
+        for kind, key, name in tool_events(self.arm, record):
+            if kind == "start" and key not in self.open and not any(c["key"] == key for c in self.calls):
+                call = {"order": len(self.calls) + 1, "key": key, "name": name, "start": at, "end": None}
+                self.calls.append(call)
+                self.open[key] = call
+            elif kind == "end" and key in self.open:
+                self.open.pop(key)["end"] = at
+
+    def report(self) -> dict[str, Any]:
+        overlaps = []
+        for i, a in enumerate(self.calls):
+            for b in self.calls[i + 1 :]:
+                a_end = a["end"] if a["end"] is not None else float("inf")
+                b_end = b["end"] if b["end"] is not None else float("inf")
+                if a["start"] < b_end and b["start"] < a_end:
+                    overlaps.append([a["order"], b["order"]])
+        overlapped = sorted({n for pair in overlaps for n in pair})
+        return {
+            "calls": [
+                {
+                    "order": c["order"],
+                    "name": c["name"],
+                    "start": round(c["start"], 3),
+                    "end": None if c["end"] is None else round(c["end"], 3),
+                }
+                for c in self.calls
+            ],
+            "overlaps": overlaps,
+            "overlapping_calls": len(overlapped),
+        }
+
+
+# ── Direct arm ────────────────────────────────────────────────────────────────────────────────
+
+
+# Claude Code's own tools for each task's direct arm: the ones the task needs. The bridge arm keeps Pi's default
+# tools, so the arms compare the same task, not the same tool list.
+DIRECT_TOOLS = {"parallel-search": "Read,Grep,Glob", "fix-test": "Read,Edit,Grep,Glob"}
+
+
+def direct_command(task: str, model: str, effort: str | None, work: Path, fx: dict[str, Any]) -> list[Any]:
+    argv = [
+        "claude",
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        model,
+        "--setting-sources",
+        "project",
+        "--no-session-persistence",
+        "--permission-mode",
+        "dontAsk",
+        "--strict-mcp-config",
+        "--allowedTools",
+        DIRECT_TOOLS.get(task, "Read"),
+    ]
+    if effort:
+        argv += ["--effort", effort]
+    if task == "large-result":
+        config = work / "mcp.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "fixture": {
+                            "type": "stdio",
+                            "command": "/usr/bin/python3",
+                            "args": [str(work / "mcp_blob.py"), fx["blob"]],
+                        }
+                    }
+                }
+            )
+        )
+        argv += ["--mcp-config", str(config), "--allowedTools", "mcp__fixture__fixture_blob"]
+    return argv
+
+
+def direct_turn_line(text: str) -> str:
+    return json.dumps({"type": "user", "message": {"role": "user", "content": text}})
+
+
+def run_direct(task: str, model: str, effort: str | None, work: Path, fx: dict[str, Any]) -> dict[str, Any]:
+    argv = direct_command(task, model, effort, work, fx)
+    started = time.monotonic()
+    # The CLI or Pi with arguments the bench builds, and no shell.
+    proc = subprocess.Popen(  # noqa: S603  # nosec B603
+        argv,
+        cwd=work,
+        env=clean_env(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    reader = Lines(proc)
+    turns, all_records = [], []
+    requests: dict[str, Any] = {}
+    tool_calls = 0
+    tools = ToolLog(CLI, started)
+    for text in fx["turns"]:
+        t0 = time.monotonic()
+        first = None
+        answer: list[Any] = []
+        if proc.stdin is None:
+            break
+        proc.stdin.write(direct_turn_line(text) + "\n")
+        proc.stdin.flush()
+
+        def seen(record: Any, answer: Any = answer) -> None:
+            nonlocal first, tool_calls
+            tools.feed(record, time.monotonic())
+            if record.get("type") == "assistant":
+                message = record.get("message") or {}
+                if message.get("id") and message.get("usage"):
+                    requests[message["id"]] = message["usage"]
+                for block in message.get("content") or []:
+                    if block.get("type") == "text" and block.get("text"):
+                        first = first or time.monotonic()
+                        answer.append(block["text"])
+                    if block.get("type") == "tool_use":
+                        tool_calls += 1
+
+        records = reader.until(lambda r: r.get("type") == "result", time.monotonic() + TURN_SECONDS, seen)
+        all_records += records
+        turns.append(
+            {
+                "seconds": round(time.monotonic() - t0, 3),
+                "first_output_seconds": round(first - t0, 3) if first else None,
+                "answer": "".join(answer),
+            }
+        )
+    finished = time.monotonic()  # the last answer: how the process ends is not part of the task
+    if proc.stdin is not None:
+        proc.stdin.close()
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    (work / "direct.jsonl").write_text("".join(json.dumps(r) + "\n" for r in all_records))
+    results = [r for r in all_records if r.get("type") == "result"]
+    return {
+        "turns": turns,
+        "seconds": round(finished - started, 3),
+        "tool_calls": tool_calls,
+        "tools": tools.report(),
+        "usage": count_direct(requests, results),
+        "exit": proc.returncode,
+    }
+
+
+def count_direct(requests: dict[str, Any], results: list[Any]) -> dict[str, Any]:
+    rows = list(requests.values())
+    billed = sum(
+        u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("output_tokens", 0) for u in rows
+    )
+    reads = sum(u.get("cache_read_input_tokens", 0) for u in rows)
+    model_usage = (results[-1].get("modelUsage") if results else None) or {}
+    cli_total = {
+        k: sum(v.get(k, 0) for v in model_usage.values())
+        for k in ("inputTokens", "outputTokens", "cacheCreationInputTokens", "cacheReadInputTokens")
+    }
+    # The verbose stream's assistant events can carry output counts from before the message
+    # completed, so the session total from the last result is the authority when present.
+    if model_usage:
+        billed = cli_total["inputTokens"] + cli_total["cacheCreationInputTokens"] + cli_total["outputTokens"]
+        reads = cli_total["cacheReadInputTokens"]
+    return {
+        "requests": len(rows),
+        "billed": billed,
+        "cache_reads": reads,
+        "cli_session_total": cli_total,
+        "stream_billed": sum(
+            u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("output_tokens", 0) for u in rows
+        ),
+    }
+
+
+# ── Bridge arm ────────────────────────────────────────────────────────────────────────────────
+
+
+def bridge_tools(task: str) -> list[str]:
+    """Pi's tool flags for the bridge arm. The large-result task offers the fixture tool and the tool that
+    retrieves what the native does not show at once, as the direct arm does. Claude Code saves a long result to a
+    file and shows a preview, so it gets Pi's read tool, as the direct arm allows Claude Code's own Read."""
+    if task != "large-result":
+        return []
+    return ["--tools", "fixture_blob,read"]
+
+
+def ensure_catalog(model: str, env: dict[str, Any]) -> None:
+    """Save the CLI's model list in the run's state folder, as setup does, and stop unless it lists `model`. The
+    extension offers only a saved list when Pi starts, and Pi resolves --model at once."""
+    # The package's endpoint script with fixed arguments, and no shell.
+    done = subprocess.run(  # noqa: S603  # nosec B603
+        [sys.executable, str(ROOT / "endpoint" / "endpoint.py"), "models", "--refresh"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    if done.returncode != 0:
+        # A list printed with a failed save (exit 3) is not a saved list: Pi would start without it. Keep the reason.
+        # Its standard error, which the endpoint scrubbed when it wrote it (command_line), names the cause.
+        reason = " ".join((done.stderr or "").split())[-600:] or "no message"
+        raise SystemExit(
+            f"bench: saving {CLI}'s model list failed (endpoint.py models exited {done.returncode}): {reason}"
+        )
+    listed: list[str] = []
+    for line in (done.stdout or "").splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("provider") == PROVIDER and record.get("source") == "cli":
+            listed = [str(m.get("id")) for m in record.get("models") or [] if isinstance(m, dict)]
+    if model not in listed:
+        shown = ", ".join(listed) or "nothing"
+        raise SystemExit(f"bench: {CLI} does not list {model} (it lists {shown}); choose one of those")
+
+
+def run_bridge(
+    task: str, model: str, effort: str | None, work: Path, fx: dict[str, Any], scratch: Path
+) -> dict[str, Any]:
+    home, state = scratch / "pihome", scratch / "state"
+    home.mkdir()
+    port = free_port()
+    selector = f"{PROVIDER}/{model}" + (f":{effort}" if effort else "")
+    argv = [
+        "pi",
+        "--mode",
+        "rpc",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "-e",
+        str(ROOT / "extensions" / "index.ts"),
+        "--model",
+        selector,
+    ]
+    if task == "large-result":
+        argv += ["-e", str(work / "pi_tool.ts"), *bridge_tools(task)]
+    env = clean_env(
+        {
+            "PI_CODING_AGENT_DIR": str(home),
+            f"{ENV}_PORT": str(port),
+            f"{ENV}_STATE_DIR": str(state),
+            f"{ENV}_EXIT_IDLE": "20",
+            "BENCH_BLOB": fx.get("blob", ""),
+        }
+    )
+    ensure_catalog(model, env)
+    started = time.monotonic()
+    # The CLI or Pi with arguments the bench builds, and no shell.
+    proc = subprocess.Popen(  # noqa: S603  # nosec B603
+        argv, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    reader = Lines(proc)
+    turns, all_records, consumed = [], [], []
+    tool_calls = 0
+    tools = ToolLog("pi", started)
+    for n, text in enumerate(fx["turns"]):
+        t0 = time.monotonic()
+        first = None
+        answer: list[Any] = []
+        if proc.stdin is None:
+            break
+        proc.stdin.write(json.dumps({"id": f"t{n}", "type": "prompt", "message": text}) + "\n")
+        proc.stdin.flush()
+
+        def seen(record: Any, answer: Any = answer) -> None:
+            nonlocal first, tool_calls
+            tools.feed(record, time.monotonic())
+            if record.get("type") == "message_update":
+                update = record.get("assistantMessageEvent") or {}
+                if update.get("type") == "text_delta" and update.get("delta"):
+                    first = first or time.monotonic()
+            if record.get("type") == "tool_execution_start":
+                tool_calls += 1
+            if record.get("type") == "message_end" and (record.get("message") or {}).get("role") == "assistant":
+                message = record["message"]
+                answer[:] = [b.get("text", "") for b in message.get("content") or [] if b.get("type") == "text"]
+                for d in message.get("diagnostics") or []:
+                    if str(d.get("type", "")).endswith("-consumed"):
+                        consumed.append(d.get("details") or {})
+
+        records = reader.until(lambda r: r.get("type") == "agent_settled", time.monotonic() + TURN_SECONDS, seen)
+        all_records += records
+        turns.append(
+            {
+                "seconds": round(time.monotonic() - t0, 3),
+                "first_output_seconds": round(first - t0, 3) if first else None,
+                "answer": "".join(answer),
+            }
+        )
+    finished = time.monotonic()  # the last answer: how the process ends is not part of the task
+    if proc.stdin is not None:
+        proc.stdin.close()
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    (work / "bridge.jsonl").write_text("".join(json.dumps(r) + "\n" for r in all_records))
+    time.sleep(1.5)
+    receipts = (
+        [json.loads(p.read_text()) for p in sorted((state / "receipts").glob("*.json"))] if state.exists() else []
+    )
+    billed = sum(
+        c.get("input_tokens", 0) + c.get("cache_creation_input_tokens", 0) + c.get("output_tokens", 0) for c in consumed
+    )
+    reads = sum(c.get("cache_read_input_tokens", 0) for c in consumed)
+    native: dict[str, Any] = {}
+    for r in receipts:
+        native.update(r.get("native_requests") or {})
+    native_billed = sum(
+        u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("output_tokens", 0)
+        for u in native.values()
+    )
+    parts = [p for r in receipts for p in (r.get("results") or [])]
+    return {
+        "turns": turns,
+        "seconds": round(finished - started, 3),
+        "tool_calls": tool_calls,
+        "tools": tools.report(),
+        "usage": {
+            "requests": sum(c.get("requests", 0) for c in consumed),
+            "billed": billed,
+            "cache_reads": reads,
+            "receipt_native_requests": len(native),
+            "receipt_native_billed": native_billed,
+            "cli_session_total": [
+                (r.get("result") or {}).get("model_usage") or (r.get("result") or {}).get("usage") for r in receipts
+            ],
+        },
+        "result_parts": parts,
+        "exit": proc.returncode,
+        "receipts": len(receipts),
+    }
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────────────────────
+
+
+def parser() -> argparse.ArgumentParser:
+    found = argparse.ArgumentParser(prog="script/bench", description=__doc__.split("\n\n")[0])
+    found.add_argument("--task", required=True, choices=list(TASKS))
+    found.add_argument("--model", required=True)
+    found.add_argument("--effort")
+    found.add_argument("--arms", default="direct,bridge")
+    found.add_argument("--runs", type=int, default=1)
+    found.add_argument(
+        "--out",
+        default=f"{CONFIG['package']}-bench",
+        help=(
+            f"the folder for the run reports; default ./{CONFIG['package']}-bench in the current folder. The reports"
+            " are the record of a measurement, so they stay where you run the bench, not in a temporary folder"
+            " the system clears; give another folder here to keep them elsewhere"
+        ),
+    )
+    found.add_argument("--keep", action="store_true", help="keep each run's fixture folder")
+    return found
+
+
+def main(argv: list[str]) -> int:
+    args = parser().parse_args(argv)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    arms = [a for a in args.arms.split(",") if a]
+    for run in range(args.runs):
+        order = arms[:]
+        random.shuffle(order)
+        for arm in order:
+            scratch = Path(tempfile.mkdtemp(prefix=f"bench-{arm}-"))
+            work = scratch / "work"
+            fx = fixture(args.task, work)
+            if arm == "direct":
+                result = run_direct(args.task, args.model, args.effort, work, fx)
+            else:
+                result = run_bridge(args.task, args.model, args.effort, work, fx, scratch)
+            final = result["turns"][-1]["answer"] if result["turns"] else ""
+            report = {
+                "schema": f"{CONFIG['schemaPrefix']}.bench.v1",
+                "task": args.task,
+                "model": args.model,
+                "effort": args.effort,
+                "arm": arm,
+                "run": run,
+                "order": order,
+                "expect": fx["expect"],
+                "correct": correct(args.task, final, fx["expect"], work),
+                **result,
+            }
+            name = f"{time.strftime('%Y%m%dT%H%M%S')}-{args.task}-{args.model}-{arm}-{run}.json"
+            (out / name).write_text(json.dumps(report, indent=2) + "\n")
+            u = result["usage"]
+            print(
+                f"{arm:6} run {run} correct={report['correct']} billed={u['billed']} cache_reads={u['cache_reads']}"
+                f" requests={u['requests']} tools={result['tool_calls']}"
+                f" calls={','.join(c['name'] for c in result['tools']['calls'])}"
+                f" overlapping={result['tools']['overlapping_calls']} seconds={result['seconds']}"
+                f" first_output={result['turns'][0]['first_output_seconds'] if result['turns'] else None}"
+                f" -> {out / name}"
+            )
+            if args.keep:
+                print(f"       fixture kept in {scratch}")
+            else:
+                shutil.rmtree(scratch, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

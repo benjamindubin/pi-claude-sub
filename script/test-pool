@@ -1,0 +1,2456 @@
+#!/usr/bin/env python3
+"""Standard Python test pool (test-plan.v1).
+
+Python 3.9+ standard library only. Resolves repository root as dirname(script)/..
+"""
+from __future__ import annotations
+
+import atexit
+import errno
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import select
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+SELF_PATH = os.path.abspath(__file__)
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(SELF_PATH), ".."))
+
+SIGNAL_NUMBERS: Dict[str, int] = {
+    "SIGHUP": signal.SIGHUP,
+    "SIGINT": signal.SIGINT,
+    "SIGTERM": signal.SIGTERM,
+}
+
+FORBIDDEN_GIT_ENV: Tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+)
+
+MESSAGES: Dict[str, str] = {
+    "test_pool_usage": "Usage: {program} --run-root <dir> [--own <path>]... [--installed] [--only <job or file>]... [--fresh] [--results-fd <n>]",
+    "test_pool_invalid_arg": "Invalid option: {detail}.",
+    "test_pool_invalid_plan": "Invalid test plan at {path}: {detail}.",
+    "test_pool_start": "Running {jobs} jobs, {workers} at a time ({cores} checker slots).",
+    "test_pool_recorded_all": "All {jobs} jobs ({tests} tests) already passed on this code, the last one {age} ago on {host}. Nothing to run. Pass --fresh to run them again.",
+    "test_pool_recorded_some": "{covered} of {jobs} jobs already passed on this code. Running the other {rest}.",
+    "test_pool_not_added": "Some files are new or deleted and not added to Git yet. Run git add first, and this run also counts after the commit.",
+    "test_pool_job_ok": "ok   {seconds}s {name}",
+    "test_pool_job_skipped_check": "     {name}: {line}",
+    "test_pool_job_fail": "FAIL {seconds}s {name} ({outcome})",
+    "test_pool_job_output_header": "=== {name} failed ({outcome}) in {seconds}s ===",
+    "test_pool_leftovers_files": "Temporary files left by {name} ({outcome}): {files}",
+    "test_pool_leftovers_late": "Late temporary files found after all jobs ended for {name} ({outcome}): {files}",
+    "test_pool_leftovers_job_folder": "Files left by {name} in its job folder, outside its TMPDIR and HOME: {files}",
+    "test_pool_leftovers_run_folder": "Files left in the run folder, outside every job's folder: {files}",
+    "test_pool_leftovers_processes": "Processes left running by {name} after exit: {pids}",
+    "test_pool_quiet": "Stopped {name}: it reported nothing for {seconds} seconds, so it counts as failed. A program it started may still be running. TEST_QUIET_SECONDS changes this limit, and 0 turns it off.",
+    "test_pool_expect_short": "Job {name} reported {actual} tests, fewer than the expected {expected}.",
+    "test_pool_expect_short_screens": "Job {name} reported {actual} real-terminal checks, fewer than the expected {expected}.",
+    "test_pool_stopped": "Stopped by {signal} (exit {code}).",
+    "test_pool_not_saved": "Did not save this run's passes, so the next run repeats them: {reason}.",
+    "test_pool_summary_jobs": "=== {ran} of {total} jobs ran, {workers} at a time, in {seconds}s ===",
+    "test_pool_summary_tests": "Tests: {tests} total, {pass} pass, {fail} fail, {cancelled} cancelled, {skipped} skipped.",
+    "test_pool_summary_screens": "Real-terminal checks: {screens} total, {pass} pass, {fail} fail.",
+    "test_pool_repeat_imported": "Repeated tests: {count} of {first} in {place}, also imported by {file}. Only {place} runs them.",
+    "test_pool_repeat_inherited": "Repeated tests: {count} of {first} in {place} run again as {case} in {file}. Put shared setup in a class without tests.",
+    "test_pool_slowest_header": "Slowest jobs:",
+    "test_pool_slowest_row": "  {seconds}s {status} {name}",
+    "test_pool_failed_list": "Failed jobs: {names}",
+    "test_pool_not_started_header": "Not started:",
+    "test_pool_not_started_row": "  {name} ({reason})",
+    "test_pool_folder_replaced": "Did not delete {path}: something else replaced it during the run.",
+    "test_pool_folder_missing": "{path} was deleted or moved away during the run.",
+    "test_pool_folder_replaced_preserved": "Moved {path} to {preserved} instead of deleting it: it was replaced during the run.",
+}
+
+ALLOWED_TOP_KEYS = {"schema", "jobs", "receipt_blockers", "inputs"}
+INPUT_NAMES = {"programs": r"[A-Za-z0-9][A-Za-z0-9._+-]*", "env": r"[A-Za-z_][A-Za-z0-9_]*"}
+ALLOWED_JOB_KEYS = {
+    "name",
+    "node-test",
+    "unittest",
+    "python",
+    "command",
+    "cwd",
+    "env",
+    "cost",
+    "after",
+    "checker",
+    "sandbox",
+    "expect",
+    "slots",
+    "installed",
+    "finally",
+}
+
+
+_FMT_TOKEN_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+
+
+# Runs one unittest target as `python -m unittest -v` does, without the classes it imports from another target of the
+# same plan entry. The Node pool holds the same program.
+UNITTEST_ONCE = """import json, os, sys, unittest
+from unittest import TestCase, TestLoader
+
+TARGETS = {os.path.realpath(t) if os.path.isabs(t) else t for t in json.loads(sys.argv[1])}
+# What Python and unittest set on every class.
+OWN = {"__annotate_func__", "__annotations__", "__annotations_cache__", "__dict__", "__doc__", "__firstlineno__"}
+OWN |= {"__module__", "__qualname__", "__static_attributes__", "__weakref__", "_classSetupFailed", "_class_cleanups"}
+repeats = {}
+
+
+def file_of(cls):
+    path = getattr(sys.modules.get(cls.__module__), "__file__", None)
+    return path and os.path.realpath(path)
+
+
+def overrides(case, first):
+    added = {n for k in case.__mro__ if k not in first.__mro__ for n in vars(k)} - OWN
+    return any(hasattr(first, n) for n in added)
+
+
+class Once(TestLoader):
+    module = None
+
+    def loadTestsFromModule(self, module, *args, **kwargs):
+        # A file with load_tests chooses its own tests.
+        before, self.module = self.module, None if hasattr(module, "load_tests") else module
+        try:
+            return super().loadTestsFromModule(module, *args, **kwargs)
+        finally:
+            self.module = before
+
+    def collected(self, cls, name):
+        module = sys.modules.get(cls.__module__)
+        return (
+            issubclass(cls, TestCase)
+            and cls is not TestCase
+            and (cls.__module__ in TARGETS or file_of(cls) in TARGETS)
+            and getattr(module, cls.__name__, None) is cls
+            and not hasattr(module, "load_tests")
+            and name in super().getTestCaseNames(cls)
+        )
+
+    def getTestCaseNames(self, case):
+        names = super().getTestCaseNames(case)
+        if self.module is None:
+            return names
+        imported = case.__module__ != self.module.__name__
+        kept = []
+        for name in names:
+            places = [case] if imported else [c for c in case.__mro__[1:] if not overrides(case, c)]
+            first = next((c for c in places if self.collected(c, name)), None)
+            # An imported class is the same class. An inherited test may act differently, so it runs and is only named.
+            if first is None or not imported:
+                kept.append(name)
+            if first is not None:
+                key = (case.__name__, self.module.__file__, first.__name__, file_of(first), imported)
+                repeats[key] = repeats.get(key, 0) + 1
+        return kept
+
+
+if sys.path and sys.path[0] == "":
+    sys.path[0] = os.getcwd()
+sys.argv = ["python -m unittest", "-v", sys.argv[2]]
+result = unittest.main(module=None, argv=sys.argv, testLoader=Once(), exit=False).result
+for key, count in repeats.items():
+    print("test-pool-repeat " + json.dumps([*key, count]), file=sys.stderr)
+if not result.wasSuccessful():
+    sys.exit(1)
+if result.testsRun == 0 and not result.skipped and not repeats and sys.version_info >= (3, 12):
+    sys.exit(5)
+"""
+
+
+def fmt(key: str, **kwargs: Any) -> str:
+    return _FMT_TOKEN_RE.sub(
+        lambda m: str(kwargs[m.group(1)]) if m.group(1) in kwargs else m.group(0),
+        MESSAGES[key],
+    )
+
+
+def fmt_seconds(elapsed_s: float) -> str:
+    return f"{elapsed_s:.1f}"
+
+
+def write_out(line: str) -> None:
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+# Lines a passing job prints when it skipped a checker that is not installed, so a green run still shows them.
+_SKIPPED_CHECK_RE = re.compile(r"^(?:check: )?skipped: ", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Internal job leader mode
+# ---------------------------------------------------------------------------
+
+
+def list_group_pids(pgid: int) -> List[int]:
+    try:
+        res = subprocess.run(
+            # -A lists every process: a job runs in its own session with no controlling terminal.
+            ["ps", "-A", "-o", "pid=,pgid="],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return [pgid]
+        pids: List[int] = []
+        for line in res.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                if int(parts[1]) == pgid:
+                    pids.append(int(parts[0]))
+        pids.sort()
+        return pids if pids else [pgid]
+    except OSError:
+        return [pgid]
+
+
+def quiet_limit() -> int:
+    """How long a node-test job may report nothing before it is stopped. Node ends each test within 5 minutes, so a
+    longer silence means that no test is running and the file cannot end by itself."""
+    raw = os.environ.get("TEST_QUIET_SECONDS", "")
+    return int(raw) if re.fullmatch(r"0|[1-9][0-9]{0,5}", raw) else 360
+
+
+def run_leader(args: List[str]) -> int:
+    # Install no-op handlers (not SIG_IGN) so exec resets INT, TERM, and HUP to SIG_DFL in the child.
+    def _ignore_signal(_signum: int, _frame: Any) -> None:
+        return None
+
+    signal.signal(signal.SIGINT, _ignore_signal)
+    signal.signal(signal.SIGTERM, _ignore_signal)
+    signal.signal(signal.SIGHUP, _ignore_signal)
+
+    if "--" not in args:
+        sys.stderr.write("internal-leader: invalid arguments\n")
+        return 2
+    sep_idx = args.index("--")
+    if len(args) < 4 or sep_idx < 3 or sep_idx >= len(args) - 1:
+        sys.stderr.write("internal-leader: invalid arguments\n")
+        return 2
+
+    log_path = args[0]
+    cwd = args[1]
+    env_path = args[2]
+    quiet_seconds = int(args[3]) if sep_idx > 3 else 0
+    cmd_argv = args[sep_idx + 1 :]
+
+    try:
+        with open(env_path, "r", encoding="utf-8") as fh:
+            child_env = json.load(fh)
+        # The file holds the job's whole environment, so it goes as soon as it has been read.
+        os.unlink(env_path)
+        if not isinstance(child_env, dict):
+            raise ValueError("env file must contain a JSON object")
+    except Exception as exc:
+        sys.stdout.write(
+            json.dumps({"code": 1, "signal": None, "spawnError": str(exc), "leftoverPids": []}) + "\n"
+        )
+        sys.stdout.flush()
+        return 0
+
+    try:
+        log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    except OSError as exc:
+        sys.stdout.write(
+            json.dumps({"code": 1, "signal": None, "spawnError": str(exc), "leftoverPids": []}) + "\n"
+        )
+        sys.stdout.flush()
+        return 0
+
+    try:
+        child = subprocess.Popen(
+            cmd_argv,
+            cwd=cwd,
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fd,
+            stderr=log_fd,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        try:
+            os.write(log_fd, f"spawn error: {exc}\n".encode("utf-8", errors="replace"))
+        except OSError:
+            pass
+        try:
+            os.close(log_fd)
+        except OSError:
+            pass
+        sys.stdout.write(
+            json.dumps({"code": 127, "signal": None, "spawnError": str(exc), "leftoverPids": []}) + "\n"
+        )
+        sys.stdout.flush()
+        return 0
+    finally:
+        try:
+            os.close(log_fd)
+        except OSError:
+            pass
+
+    child_pgid = child.pid
+    stop_requested = False
+    parent_gone = False
+    child_exited = False
+    exit_code: Optional[int] = None
+    exit_signal: Optional[str] = None
+    leftover_pids: List[int] = []
+    quiet = False
+    log_size = 0
+    quiet_ms = 0
+    step_ms = min(5000, quiet_seconds * 100)
+    next_look = time.monotonic() + step_ms / 1000
+    stdin_fd = sys.stdin.fileno()
+    buf = b""
+
+    def signal_group(sig_num: int) -> None:
+        try:
+            os.killpg(child_pgid, sig_num)
+            return
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            try:
+                os.kill(child_pgid, sig_num)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    def is_group_alive() -> bool:
+        try:
+            os.killpg(child_pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            try:
+                os.kill(child_pgid, 0)
+                return True
+            except OSError:
+                return False
+        except OSError:
+            return False
+
+    while True:
+        if not parent_gone:
+            try:
+                readable, _, _ = select.select([stdin_fd], [], [], 0.02)
+            except InterruptedError:
+                readable = []
+            except OSError:
+                readable = []
+                parent_gone = True
+            if readable:
+                try:
+                    chunk = os.read(stdin_fd, 4096)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    parent_gone = True
+                    stop_requested = True
+                    signal_group(signal.SIGKILL)
+                else:
+                    buf += chunk
+                    while b"\n" in buf:
+                        raw_line, buf = buf.split(b"\n", 1)
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if line.startswith("SIGNAL "):
+                            sig_name = line[7:].strip()
+                            stop_requested = True
+                            sig_num = SIGNAL_NUMBERS.get(sig_name)
+                            if sig_num is not None:
+                                signal_group(sig_num)
+                        elif line == "KILL":
+                            stop_requested = True
+                            signal_group(signal.SIGKILL)
+        else:
+            time.sleep(0.02)
+
+        # Stop a job whose log has not grown for quiet_seconds. Each look adds its own interval, so a computer that
+        # sleeps or runs late never makes a job look quiet for longer than it was. A stop gives the job all the time it
+        # needs.
+        watching = quiet_seconds > 0 and not (quiet or child_exited or stop_requested)
+        if watching and time.monotonic() >= next_look:
+            next_look = time.monotonic() + step_ms / 1000
+            try:
+                size = os.stat(log_path).st_size
+            except OSError:
+                size = log_size  # An unreadable log counts as quiet.
+            quiet_ms = quiet_ms + step_ms if size == log_size else 0
+            log_size = size
+            if quiet_ms >= quiet_seconds * 1000:
+                quiet = True
+                signal_group(signal.SIGKILL)
+
+        if not child_exited:
+            ret = child.poll()
+            if ret is not None:
+                child_exited = True
+                if ret < 0:
+                    sig_num = -ret
+                    try:
+                        exit_signal = signal.Signals(sig_num).name
+                    except ValueError:
+                        exit_signal = f"SIG{sig_num}"
+                    exit_code = None
+                else:
+                    exit_code = ret
+                    exit_signal = None
+                if not stop_requested and not quiet and is_group_alive():
+                    leftover_pids = list_group_pids(child_pgid)
+                    signal_group(signal.SIGKILL)
+
+        if child_exited and not is_group_alive():
+            break
+
+    if not parent_gone:
+        sys.stdout.write(
+            json.dumps({"code": exit_code, "signal": exit_signal, "leftoverPids": leftover_pids, "quiet": quiet})
+            + "\n"
+        )
+        sys.stdout.flush()
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Glob matching (POSIX relative paths)
+# ---------------------------------------------------------------------------
+
+
+def glob_to_regex(pattern: str) -> re.Pattern[str]:
+    out = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                    continue
+                out.append(".*")
+                i += 2
+                continue
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def has_glob_meta(pattern: str) -> bool:
+    return ("*" in pattern) or ("?" in pattern)
+
+
+def is_inside_dir(base: str, candidate: str) -> bool:
+    rel = os.path.relpath(candidate, base)
+    return rel != ".." and not rel.startswith(".." + os.sep) and not os.path.isabs(rel)
+
+
+def are_inputs(value: Any) -> bool:
+    return isinstance(value, dict) and all(
+        kind in INPUT_NAMES
+        and isinstance(names, list)
+        and all(isinstance(name, str) and re.fullmatch(INPUT_NAMES[kind], name) for name in names)
+        and len(set(names)) == len(names)
+        for kind, names in value.items()
+    )
+
+
+def is_safe_rel_path(p: Any) -> bool:
+    if not isinstance(p, str) or not p or p.startswith("/"):
+        return False
+    return ".." not in p.split("/")
+
+
+def expand_repo_glob(repo_root: str, pattern: str) -> List[str]:
+    if not has_glob_meta(pattern):
+        abs_p = os.path.abspath(os.path.join(repo_root, pattern))
+        if not is_inside_dir(repo_root, abs_p):
+            return []
+        try:
+            st = os.lstat(abs_p)
+            if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                return [pattern.replace("\\", "/")]
+        except OSError:
+            return []
+        return []
+
+    regex = glob_to_regex(pattern)
+    matches: List[str] = []
+    skip_dirs = {".git", "node_modules"}
+
+    def walk(cur_dir: str, rel_prefix: str) -> None:
+        try:
+            entries = list(os.scandir(cur_dir))
+        except OSError:
+            return
+        for entry in entries:
+            rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            if entry.is_dir(follow_symlinks=False):
+                if entry.name in skip_dirs and entry.name not in pattern:
+                    continue
+                walk(entry.path, rel)
+            elif entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                if regex.match(rel):
+                    matches.append(rel)
+
+    walk(repo_root, "")
+    matches.sort()
+    return matches
+
+
+# ---------------------------------------------------------------------------
+# CLI argument parsing
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: List[str]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    opts: Dict[str, Any] = {
+        "run_root": None,
+        "own": [],
+        "installed": False,
+        "only": [],
+        "fresh": False,
+        "results_fd": None,
+    }
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--run-root":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                return None, "missing value for --run-root"
+            opts["run_root"] = argv[i + 1]
+            i += 2
+        elif arg == "--own":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                return None, "missing value for --own"
+            opts["own"].append(argv[i + 1])
+            i += 2
+        elif arg == "--installed":
+            opts["installed"] = True
+            i += 1
+        elif arg == "--fresh":
+            opts["fresh"] = True
+            i += 1
+        elif arg == "--results-fd":
+            value = argv[i + 1] if i + 1 < len(argv) else ""
+            if not value.isascii() or not value.isdigit() or int(value) < 3:
+                return None, "--results-fd needs a separate file descriptor"
+            opts["results_fd"] = int(value)
+            i += 2
+        elif arg == "--only":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                return None, "missing value for --only"
+            opts["only"].append(argv[i + 1])
+            i += 2
+        else:
+            return None, f"unknown option {arg}"
+    if not opts["run_root"]:
+        return None, "missing required --run-root <dir>"
+    return opts, None
+
+
+# ---------------------------------------------------------------------------
+# Plan loading and semantic validation
+# ---------------------------------------------------------------------------
+
+
+def is_pos_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 1
+
+
+def load_and_validate_plan(repo_root: str) -> Tuple[Optional[Dict[str, Any]], Optional[str], str]:
+    plan_path = os.path.join(repo_root, "script", "test-plan.json")
+    if not os.path.exists(plan_path):
+        return None, "file does not exist", plan_path
+    try:
+        with open(plan_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except Exception as exc:
+        return None, f"invalid JSON ({exc})", plan_path
+
+    if not isinstance(raw, dict):
+        return None, "top-level value must be an object", plan_path
+    for k in raw:
+        if k not in ALLOWED_TOP_KEYS:
+            return None, f'unknown top-level property "{k}"', plan_path
+    if raw.get("schema") != "test-plan.v1":
+        return None, 'schema must be "test-plan.v1"', plan_path
+    jobs_raw = raw.get("jobs")
+    if not isinstance(jobs_raw, list) or len(jobs_raw) == 0:
+        return None, "jobs must be a non-empty array", plan_path
+
+    blockers = raw.get("receipt_blockers", [])
+    if not isinstance(blockers, list) or not all(is_safe_rel_path(p) for p in blockers):
+        return None, "receipt_blockers must be an array of relative paths", plan_path
+    if "inputs" in raw and not are_inputs(raw["inputs"]):
+        return None, "inputs may hold programs and env, each an array of plain names", plan_path
+
+    entry_names: Set[str] = set()
+    expanded_jobs: List[Dict[str, Any]] = []
+    expanded_name_set: Set[str] = set()
+    entry_to_expanded: Dict[str, List[str]] = {}
+    entry_is_finally: Dict[str, bool] = {}
+    group_expects: List[Dict[str, Any]] = []
+
+    for idx, entry in enumerate(jobs_raw):
+        if not isinstance(entry, dict):
+            return None, f"jobs[{idx}] must be an object", plan_path
+        for k in entry:
+            if k not in ALLOWED_JOB_KEYS:
+                return None, f'jobs[{idx}] has unknown property "{k}"', plan_path
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None, f"jobs[{idx}].name must be a non-empty string", plan_path
+        if name in entry_names:
+            return None, f'duplicate plan entry name "{name}"', plan_path
+        entry_names.add(name)
+
+        kinds = [k for k in ("node-test", "unittest", "command") if k in entry]
+        if len(kinds) != 1:
+            return None, f'job "{name}" must specify exactly one of node-test, unittest, or command', plan_path
+        kind = kinds[0]
+        if kind == "unittest":
+            py_cmd = entry.get("python")
+            if (
+                not isinstance(py_cmd, list)
+                or len(py_cmd) == 0
+                or not all(isinstance(s, str) and len(s) > 0 for s in py_cmd)
+            ):
+                return None, f'unittest job "{name}" requires non-empty python argument array', plan_path
+        elif "python" in entry:
+            return None, f'job "{name}" may only set python when kind is unittest', plan_path
+
+        cwd_rel = "."
+        if "cwd" in entry:
+            if not is_safe_rel_path(entry["cwd"]):
+                return None, f'job "{name}" has invalid cwd "{entry["cwd"]}"', plan_path
+            abs_cwd = os.path.abspath(os.path.join(repo_root, entry["cwd"]))
+            if not is_inside_dir(repo_root, abs_cwd) or not os.path.isdir(abs_cwd):
+                return None, f'job "{name}" cwd "{entry["cwd"]}" does not exist inside repository', plan_path
+            cwd_rel = entry["cwd"]
+
+        job_env: Dict[str, str] = {}
+        if "env" in entry:
+            if not isinstance(entry["env"], dict):
+                return None, f'job "{name}" env must be an object', plan_path
+            for ek, ev in entry["env"].items():
+                if not isinstance(ev, str):
+                    return None, f'job "{name}" env.{ek} must be a string', plan_path
+                if ek in FORBIDDEN_GIT_ENV:
+                    return None, f'job "{name}" must not set {ek}', plan_path
+                job_env[ek] = ev
+
+        cost: Optional[float] = None
+        if "cost" in entry:
+            c = entry["cost"]
+            if isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(c) or c < 0:
+                return None, f'job "{name}" cost must be a non-negative number', plan_path
+            cost = float(c)
+
+        if "finally" in entry and not isinstance(entry["finally"], bool):
+            return None, f'job "{name}" finally must be a boolean', plan_path
+        is_finally = entry.get("finally") is True
+        entry_is_finally[name] = is_finally
+
+        after: List[str] = []
+        if "after" in entry:
+            if is_finally:
+                return None, f'finally job "{name}" cannot declare after', plan_path
+            if not isinstance(entry["after"], list):
+                return None, f'job "{name}" after must be an array', plan_path
+            seen_after: Set[str] = set()
+            for a in entry["after"]:
+                if not isinstance(a, str) or not a.strip():
+                    return None, f'job "{name}" after entries must be non-empty strings', plan_path
+                if a in seen_after:
+                    return None, f'job "{name}" has duplicate after "{a}"', plan_path
+                seen_after.add(a)
+                after.append(a)
+
+        if "sandbox" in entry and not isinstance(entry["sandbox"], bool):
+            return None, f'job "{name}" sandbox must be a boolean', plan_path
+        if "checker" in entry and not isinstance(entry["checker"], bool):
+            return None, f'job "{name}" checker must be a boolean', plan_path
+        checker = entry.get("checker") is True
+
+        if "installed" in entry and not isinstance(entry["installed"], bool):
+            return None, f'job "{name}" installed must be a boolean', plan_path
+        installed = entry.get("installed") is True
+
+        slots = 1
+        if "slots" in entry:
+            if not is_pos_int(entry["slots"]):
+                return None, f'job "{name}" slots must be a positive integer', plan_path
+            slots = int(entry["slots"])
+
+        job_cwd = os.path.abspath(os.path.join(repo_root, cwd_rel))
+        targets: List[Dict[str, Any]] = []
+        if kind == "node-test":
+            pattern = entry["node-test"]
+            if not is_safe_rel_path(pattern):
+                return None, f'job "{name}" node-test must be a relative path or glob', plan_path
+            matched = expand_repo_glob(repo_root, pattern)
+            if not matched:
+                return None, f'job "{name}" pattern "{pattern}" matched no files', plan_path
+            for f in matched:
+                jname = name if (len(matched) == 1 and not has_glob_meta(pattern)) else f
+                abs_file = os.path.abspath(os.path.join(repo_root, f))
+                run_arg = os.path.relpath(abs_file, job_cwd)
+                targets.append(
+                    {
+                        "job_name": jname,
+                        "target_key": f,
+                        "file_path": abs_file,
+                        "argv": [
+                            "node",
+                            "--test",
+                            "--test-timeout=300000",
+                            "--test-concurrency=1",
+                            "--test-reporter=spec",
+                            run_arg,
+                        ],
+                    }
+                )
+        elif kind == "unittest":
+            spec = entry["unittest"]
+            if isinstance(spec, str):
+                if not is_safe_rel_path(spec):
+                    return None, f'job "{name}" unittest glob must be a relative path or glob', plan_path
+                matched = expand_repo_glob(repo_root, spec)
+                if not matched:
+                    return None, f'job "{name}" pattern "{spec}" matched no files', plan_path
+                places = json.dumps([os.path.abspath(os.path.join(repo_root, f)) for f in matched])
+                for f in matched:
+                    jname = name if (len(matched) == 1 and not has_glob_meta(spec)) else f
+                    abs_file = os.path.abspath(os.path.join(repo_root, f))
+                    run_arg = os.path.relpath(abs_file, job_cwd)
+                    targets.append(
+                        {
+                            "job_name": jname,
+                            "target_key": f,
+                            "file_path": abs_file,
+                            "argv": list(entry["python"]) + ["-c", UNITTEST_ONCE, places, run_arg],
+                        }
+                    )
+            elif (
+                isinstance(spec, list)
+                and len(spec) > 0
+                and all(isinstance(s, str) and bool(s.strip()) for s in spec)
+            ):
+                seen_mod: Set[str] = set()
+                for item in spec:
+                    if item in seen_mod:
+                        return None, f'job "{name}" has duplicate unittest target "{item}"', plan_path
+                    seen_mod.add(item)
+                found = [os.path.abspath(os.path.join(repo_root, item)) for item in spec]
+                places = json.dumps([path if os.path.exists(path) else spec[i] for i, path in enumerate(found)])
+                for item in spec:
+                    jname = name if len(spec) == 1 else item
+                    cand = os.path.abspath(os.path.join(repo_root, item))
+                    is_file = os.path.exists(cand)
+                    run_arg = os.path.relpath(cand, job_cwd) if is_file else item
+                    targets.append(
+                        {
+                            "job_name": jname,
+                            "target_key": item,
+                            "file_path": cand if is_file else None,
+                            "argv": list(entry["python"]) + ["-c", UNITTEST_ONCE, places, run_arg],
+                        }
+                    )
+            else:
+                return None, f'job "{name}" unittest must be a glob string or non-empty string array', plan_path
+        else:
+            cmd = entry["command"]
+            if (
+                not isinstance(cmd, list)
+                or len(cmd) == 0
+                or not all(isinstance(s, str) and len(s) > 0 for s in cmd)
+            ):
+                return None, f'job "{name}" command must be a non-empty array of strings', plan_path
+            targets.append({"job_name": name, "target_key": name, "file_path": None, "argv": list(cmd)})
+
+        per_target_expect: Dict[str, int] = {}
+        if "expect" in entry:
+            exp = entry["expect"]
+            if is_pos_int(exp):
+                if len(targets) == 1:
+                    per_target_expect[targets[0]["job_name"]] = int(exp)
+                else:
+                    group_expects.append(
+                        {
+                            "entry_name": name,
+                            "expected": int(exp),
+                            "member_names": [t["job_name"] for t in targets],
+                        }
+                    )
+            elif kind != "command" and isinstance(exp, dict) and len(exp) > 0:
+                valid_keys = {t["target_key"] for t in targets}
+                key_to_jname = {t["target_key"]: t["job_name"] for t in targets}
+                for ek, ev in exp.items():
+                    if not is_pos_int(ev):
+                        return None, f'job "{name}" expect["{ek}"] must be a positive integer', plan_path
+                    if ek not in valid_keys:
+                        return (
+                            None,
+                            f'job "{name}" expect key "{ek}" does not match any expanded target',
+                            plan_path,
+                        )
+                    per_target_expect[key_to_jname[ek]] = int(ev)
+            else:
+                return None, f'job "{name}" has invalid expect value', plan_path
+
+        member_names: List[str] = []
+        for target in targets:
+            jname = target["job_name"]
+            if jname in expanded_name_set:
+                return None, f'duplicate expanded job name "{jname}"', plan_path
+            expanded_name_set.add(jname)
+            member_names.append(jname)
+            file_size = 0
+            if target["file_path"]:
+                try:
+                    file_size = os.stat(target["file_path"]).st_size
+                except OSError:
+                    file_size = 0
+            expanded_jobs.append(
+                {
+                    "name": jname,
+                    "entry_name": name,
+                    "target_key": target["target_key"],
+                    "kind": kind,
+                    "argv": target["argv"],
+                    "cwd": os.path.abspath(os.path.join(repo_root, cwd_rel)),
+                    "env": job_env,
+                    "cost": cost,
+                    "file_size": file_size,
+                    "raw_after": after,
+                    "deps": [],
+                    "checker": checker,
+                    "expect": per_target_expect.get(jname),
+                    "slots": slots,
+                    "installed": installed,
+                    "finally": is_finally,
+                    "plan_index": len(expanded_jobs),
+                }
+            )
+        entry_to_expanded[name] = member_names
+
+    job_by_name = {j["name"]: j for j in expanded_jobs}
+    for job in expanded_jobs:
+        resolved: List[str] = []
+        seen_dep: Set[str] = set()
+        for ref in job["raw_after"]:
+            if ref in entry_to_expanded:
+                if entry_is_finally[ref]:
+                    return None, f'job "{job["name"]}" cannot depend on finally entry "{ref}"', plan_path
+                for m in entry_to_expanded[ref]:
+                    if m not in seen_dep:
+                        seen_dep.add(m)
+                        resolved.append(m)
+            elif ref in job_by_name:
+                if job_by_name[ref]["finally"]:
+                    return None, f'job "{job["name"]}" cannot depend on finally job "{ref}"', plan_path
+                if ref not in seen_dep:
+                    seen_dep.add(ref)
+                    resolved.append(ref)
+            else:
+                return None, f'job "{job["name"]}" after target "{ref}" does not exist', plan_path
+        job["deps"] = resolved
+
+    visit_state: Dict[str, int] = {}
+
+    def has_cycle(jname: str) -> bool:
+        st = visit_state.get(jname, 0)
+        if st == 1:
+            return True
+        if st == 2:
+            return False
+        visit_state[jname] = 1
+        for dep in job_by_name[jname]["deps"]:
+            if has_cycle(dep):
+                return True
+        visit_state[jname] = 2
+        return False
+
+    for job in expanded_jobs:
+        if has_cycle(job["name"]):
+            return None, f'after dependency cycle involving "{job["name"]}"', plan_path
+
+    return (
+        {
+            "path": plan_path,
+            "jobs": expanded_jobs,
+            "inputs": raw.get("inputs"),
+            "entry_to_expanded": entry_to_expanded,
+            "group_expects": group_expects,
+        },
+        None,
+        plan_path,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Workers, durations cache, and output counter parsing
+# ---------------------------------------------------------------------------
+
+
+def is_ascii_pos_whole(val: str) -> bool:
+    return bool(re.match(r"^[1-9][0-9]*$", val))
+
+
+def has_lease() -> bool:
+    lease_raw = os.environ.get("TEST_LEASE_CORES", "")
+    return is_ascii_pos_whole(lease_raw) and len(lease_raw) <= 9
+
+
+def resolve_worker_budget(repo_root: str) -> Tuple[int, int]:
+    cpu_count = os.cpu_count() or 1
+    leased_cores = int(os.environ["TEST_LEASE_CORES"]) if has_lease() else max(1, cpu_count - 1)
+
+    worker_limit = leased_cores
+    helper = os.path.join(repo_root, "script", "test-workers")
+    if os.path.exists(helper):
+        try:
+            res = subprocess.run(
+                [helper],
+                cwd=repo_root,
+                env=os.environ,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0 and (has_lease() or not os.environ.get("TEST_LEASE_CORES")):
+                out = (res.stdout or "").strip()
+                if is_ascii_pos_whole(out) and len(out) <= 18:
+                    parsed = int(out)
+                    if parsed >= 1:
+                        worker_limit = parsed
+        except OSError:
+            pass
+    return leased_cores, worker_limit
+
+
+def load_durations_cache(repo_root: str) -> Dict[str, float]:
+    cache_path = os.path.join(repo_root, ".test-cache", "durations.json")
+    try:
+        with open(cache_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return {}
+        clean: Dict[str, float] = {}
+        for k, v in data.items():
+            if isinstance(k, str) and not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and v >= 0:
+                clean[k] = float(v)
+        return clean
+    except Exception:
+        return {}
+
+
+def save_durations_cache(repo_root: str, existing: Dict[str, float], updates: Dict[str, float]) -> None:
+    if not updates:
+        return
+    cache_dir = os.path.join(repo_root, ".test-cache")
+    cache_path = os.path.join(cache_dir, "durations.json")
+    tmp_path = os.path.join(cache_dir, f".durations.{os.getpid()}.tmp")
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        merged = dict(existing)
+        merged.update(updates)
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (json.dumps(merged, indent=2) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, cache_path)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+_NODE_SUMMARY_RE = re.compile(r"^(?:ℹ|#) (tests|pass|fail|cancelled|skipped) (\d+)$")
+_UT_RAN_RE = re.compile(r"^Ran (\d+) tests? in ")
+_NESTED_TESTS_RE = re.compile(r"^Tests: (\d+) total, (\d+) pass, (\d+) fail, (\d+) cancelled, (\d+) skipped\.$")
+_NESTED_SCREENS_RE = re.compile(r"^Real-terminal checks: (\d+) total, (\d+) pass, (\d+) fail\.$")
+_SCREEN_OK_RE = re.compile(r"^ok {3}\S+$")
+_SCREEN_FAIL_RE = re.compile(r"^FAIL \S+$")
+
+
+def counted_tests(tests: int, screens: int) -> Tuple[int, str]:
+    """The count a job's expect is checked against: its tests, or its real-terminal checks when it reports no tests."""
+    if tests == 0 and screens > 0:
+        return screens, "test_pool_expect_short_screens"
+    return tests, "test_pool_expect_short"
+
+
+def parse_job_counters(output: str) -> Dict[str, int]:
+    counters = {
+        "tests": 0,
+        "pass": 0,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "screens": 0,
+        "screens_pass": 0,
+        "screens_fail": 0,
+    }
+    lines = output.splitlines()
+
+    found_node = False
+    for line in lines:
+        m = _NODE_SUMMARY_RE.match(line)
+        if m:
+            found_node = True
+            counters[m.group(1)] += int(m.group(2))
+
+    if not found_node:
+        ut_ran = 0
+        ut_fail = 0
+        ut_skip = 0
+        for idx, line in enumerate(lines):
+            m_ran = _UT_RAN_RE.match(line)
+            if m_ran:
+                ut_ran += int(m_ran.group(1))
+                for nxt in lines[idx + 1 : min(len(lines), idx + 4)]:
+                    st = nxt.strip()
+                    if st.startswith("OK") or st.startswith("FAILED"):
+                        m_f = re.search(r"(?:^|[(,]\s*)failures=(\d+)", st)
+                        m_e = re.search(r"(?:^|[(,]\s*)errors=(\d+)", st)
+                        m_s = re.search(r"(?:^|[(,]\s*)skipped=(\d+)", st)
+                        if m_f:
+                            ut_fail += int(m_f.group(1))
+                        if m_e:
+                            ut_fail += int(m_e.group(1))
+                        if m_s:
+                            ut_skip += int(m_s.group(1))
+                        break
+        if ut_ran > 0:
+            counters["tests"] += ut_ran
+            counters["fail"] += ut_fail
+            counters["skipped"] += ut_skip
+            counters["pass"] += max(0, ut_ran - ut_fail - ut_skip)
+
+    if not found_node and counters["tests"] == 0:
+        for line in lines:
+            m_t = _NESTED_TESTS_RE.match(line)
+            if m_t:
+                counters["tests"] += int(m_t.group(1))
+                counters["pass"] += int(m_t.group(2))
+                counters["fail"] += int(m_t.group(3))
+                counters["cancelled"] += int(m_t.group(4))
+                counters["skipped"] += int(m_t.group(5))
+            m_sc = _NESTED_SCREENS_RE.match(line)
+            if m_sc:
+                counters["screens"] += int(m_sc.group(1))
+                counters["screens_pass"] += int(m_sc.group(2))
+                counters["screens_fail"] += int(m_sc.group(3))
+
+    if counters["screens"] == 0:
+        for line in lines:
+            if _SCREEN_OK_RE.match(line):
+                counters["screens"] += 1
+                counters["screens_pass"] += 1
+            elif _SCREEN_FAIL_RE.match(line):
+                counters["screens"] += 1
+                counters["screens_fail"] += 1
+
+    return counters
+
+
+# ---------------------------------------------------------------------------
+# Leftovers inspection and link-safe cleanup
+# ---------------------------------------------------------------------------
+
+
+def list_names(folder: str) -> List[str]:
+    """Names directly inside folder, or none when it cannot be read."""
+    try:
+        return sorted(os.listdir(folder))
+    except OSError:
+        return []
+
+
+def list_relative_entries(root_dir: str) -> List[str]:
+    found: List[str] = []
+
+    def walk(cur: str, prefix: str) -> None:
+        try:
+            names = sorted(os.listdir(cur))
+        except OSError:
+            return
+        for name in names:
+            full = os.path.join(cur, name)
+            rel = f"{prefix}/{name}" if prefix else name
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                found.append(rel)
+            else:
+                before = len(found)
+                walk(full, rel)
+                if len(found) == before:
+                    found.append(rel + "/")
+
+    walk(root_dir, "")
+    return found
+
+
+def remove_link_safe(target_path: str) -> None:
+    try:
+        st = os.lstat(target_path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        try:
+            os.unlink(target_path)
+        except OSError:
+            try:
+                parent = os.path.dirname(target_path)
+                pst = os.lstat(parent)
+                os.chmod(parent, (pst.st_mode & 0o777) | 0o700)
+                os.unlink(target_path)
+            except OSError:
+                pass
+        return
+
+    try:
+        os.chmod(target_path, (st.st_mode & 0o777) | 0o700)
+    except OSError:
+        pass
+    try:
+        names = os.listdir(target_path)
+    except OSError:
+        names = []
+    for name in names:
+        remove_link_safe(os.path.join(target_path, name))
+    try:
+        os.rmdir(target_path)
+    except OSError:
+        pass
+
+
+FolderId = Tuple[int, int]
+
+
+def folder_identity(path: str) -> Optional[FolderId]:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def canonical_path(path: str) -> str:
+    """A path's name with every symbolic link in it resolved, the last part included.
+
+    The parts of a path that do not exist yet keep their names."""
+    return os.path.realpath(path)
+
+
+def record_folder(recorded: Dict[str, FolderId], path: str) -> None:
+    """Record a folder once, under its first name, even when it is named two ways, such as through a linked parent."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    ident = (st.st_dev, st.st_ino)
+    if stat.S_ISDIR(st.st_mode) and ident not in recorded.values():
+        recorded[path] = ident
+
+
+def quarantine_remove(path: str, ident: FolderId, empty_only: bool, label: str) -> Optional[str]:
+    """Remove a recorded folder by moving it into a fresh sibling folder and checking it there.
+
+    Returns a report line when the folder at the path was not the recorded one."""
+    if empty_only:
+        try:
+            if os.listdir(path):
+                return None
+        except OSError:
+            return None
+    parent, base = os.path.split(path)
+    try:
+        quarantine = tempfile.mkdtemp(prefix=base + ".removing.", dir=parent)
+    except OSError:
+        if not empty_only and folder_identity(path) == ident:
+            remove_link_safe(path)
+        return None
+    if os.environ.get("TEST_POOL_TEST_SWAP_BEFORE_REMOVE") == path:
+        try:
+            os.rename(path, path + "-displaced")
+            os.mkdir(path)
+        except OSError:
+            pass
+    moved = os.path.join(quarantine, "dir")
+    try:
+        os.rename(path, moved)
+    except FileNotFoundError:
+        remove_link_safe(quarantine)
+        return fmt("test_pool_folder_missing", path=label)
+    except OSError:
+        remove_link_safe(quarantine)
+        if not empty_only and folder_identity(path) == ident:
+            remove_link_safe(path)
+        return None
+    if folder_identity(moved) != ident:
+        return fmt("test_pool_folder_replaced_preserved", path=label, preserved=moved)
+    if empty_only:
+        try:
+            os.rmdir(moved)
+        except OSError:
+            try:
+                os.rename(moved, path)
+            except OSError:
+                return fmt("test_pool_folder_replaced_preserved", path=label, preserved=moved)
+    remove_link_safe(quarantine)
+    return None
+
+
+def remove_recorded_folders(
+    recorded: Dict[str, FolderId], empty_only: Set[str], unrecorded: List[str], job_dirs: Dict[str, str]
+) -> List[str]:
+    """Remove recorded folders deepest first, leaving in place any folder deleted, moved, or replaced during the run.
+
+    The folders that contain such a folder stay in place too. Reports name the job whose folder held it."""
+
+    def label(path: str) -> str:
+        for job_dir, name in job_dirs.items():
+            if is_inside_dir(job_dir, path):
+                return f"{path} (job {name})"
+        return path
+
+    reports: List[str] = []
+    lost: List[str] = []
+    for path in sorted(recorded, key=lambda p: p.count(os.sep)):
+        if any(is_inside_dir(gone, path) for gone in lost):
+            continue
+        ident = folder_identity(path)
+        if ident != recorded[path]:
+            lost.append(path)
+            key = "test_pool_folder_missing" if ident is None else "test_pool_folder_replaced"
+            reports.append(fmt(key, path=label(path)))
+    kept = list(lost)
+
+    def skipped(path: str) -> bool:
+        return any(is_inside_dir(gone, path) for gone in lost) or any(is_inside_dir(path, k) for k in kept)
+
+    # An owned path the pool did not record goes first, so an emptied run root it does not own can be removed after it.
+    # One that holds recorded folders, such as a run root given as a symbolic link, goes after them.
+    holders = [p for p in unrecorded if any(is_inside_dir(p, r) for r in recorded)]
+    for path in unrecorded:
+        if path not in holders and not skipped(path):
+            remove_link_safe(path)
+    for path in sorted(recorded, key=lambda p: p.count(os.sep), reverse=True):
+        if skipped(path):
+            continue
+        report = quarantine_remove(path, recorded[path], path in empty_only, label(path))
+        if report is not None:
+            reports.append(report)
+            kept.append(path)
+    for path in holders:
+        if not skipped(path):
+            remove_link_safe(path)
+    return reports
+
+
+# ---------------------------------------------------------------------------
+# Saved passes: a job that passed on exactly this code does not need another run
+# ---------------------------------------------------------------------------
+
+RECORD_SCHEMA = "test-record.v1"
+SAVE_INTERVAL_S = 2.0
+DAY_S = 86_400
+
+
+def records_folder() -> Optional[str]:
+    """Where passes are saved. An empty TEST_RECORDS_DIR turns saving off."""
+    chosen = os.environ.get("TEST_RECORDS_DIR")
+    if chosen is not None:
+        return chosen if os.path.isabs(chosen) else None
+    state = os.environ.get("XDG_STATE_HOME", "")
+    if not os.path.isabs(state):
+        state = os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(state, "test-records")
+
+
+def command_output(argv: List[str], env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    try:
+        res = subprocess.run(
+            argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    return res.stdout.strip() if res.returncode == 0 else None
+
+
+class CodeReader:
+    """Names the checkout's exact content, uncommitted and untracked files included, as Git would once committed.
+
+    It works on a private index and object folder, so it changes nothing in the repository."""
+
+    def __init__(self, repo_root: str) -> None:
+        self.repo_root = repo_root
+        self.env = {k: v for k, v in os.environ.items() if k not in FORBIDDEN_GIT_ENV}
+        self.own_env = dict(self.env)
+        self.dir: Optional[str] = None
+        top = self.git("rev-parse", "--show-toplevel")
+        if top is None or canonical_path(top) != canonical_path(repo_root):
+            return
+        paths = [self.git("rev-parse", "--git-path", name) for name in ("index", "objects")]
+        if None in paths:
+            return
+        index, objects = (os.path.join(repo_root, path or "") for path in paths)
+        self.dir = tempfile.mkdtemp(prefix="test-code-")
+        # The folder goes however the pool ends.
+        atexit.register(self.close)
+        self.env["GIT_INDEX_FILE"] = os.path.join(self.dir, "index")
+        self.env["GIT_OBJECT_DIRECTORY"] = os.path.join(self.dir, "objects")
+        self.env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.path.abspath(objects)
+        os.mkdir(self.env["GIT_OBJECT_DIRECTORY"])
+        if os.path.exists(index):
+            shutil.copyfile(index, self.env["GIT_INDEX_FILE"])
+            # Git rereads a file as new as its index. An older time on the copy keeps that check.
+            saved = math.floor(os.stat(index).st_mtime)
+            os.utime(self.env["GIT_INDEX_FILE"], (saved, saved))
+
+    def git(self, *args: str) -> Optional[str]:
+        return command_output(["git", "-C", self.repo_root, "-c", "core.fsmonitor=false", *args], self.env)
+
+    def tree(self) -> Optional[str]:
+        return None if self.git("add", "-A") is None else self.git("write-tree")
+
+    def not_added(self) -> Optional[str]:
+        """New and deleted files that the repository's own index does not have yet."""
+        command = ["git", "-C", self.repo_root, "-c", "core.fsmonitor=false", "ls-files"]
+        return command_output([*command, "--others", "--deleted", "--exclude-standard"], self.own_env)
+
+    def close(self) -> None:
+        if self.dir is not None:
+            remove_link_safe(self.dir)
+
+
+def read_json(path: str) -> Any:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def lock_packages(path: str) -> Dict[str, Dict[str, Any]]:
+    lock = read_json(path)
+    packages = lock.get("packages") if isinstance(lock, dict) else None
+    if not isinstance(packages, dict):
+        return {}
+    return {key: pkg for key, pkg in packages.items() if key and isinstance(pkg, dict)}
+
+
+def node_arch() -> str:
+    machine = platform.machine()
+    return {"x86_64": "x64", "aarch64": "arm64"}.get(machine, machine)
+
+
+def supports_platform(names: Any, value: str) -> bool:
+    if not isinstance(names, list) or not names:
+        return True
+    return f"!{value}" not in names and (value in names or all(str(n).startswith("!") for n in names))
+
+
+def packages_problem(repo_root: str) -> Optional[str]:
+    """Why the installed packages may differ from what the lockfiles name, or None when they match."""
+    wanted = lock_packages(os.path.join(repo_root, "package-lock.json"))
+    if wanted:
+        found = lock_packages(os.path.join(repo_root, "node_modules", ".package-lock.json"))
+        for key, pkg in wanted.items():
+            have = found.get(key)
+            if have is not None:
+                same = all(pkg.get(field) == have.get(field) for field in ("version", "integrity", "resolved"))
+            else:
+                same = (
+                    any(pkg.get(field) for field in ("optional", "devOptional", "peer"))
+                    or not supports_platform(pkg.get("os"), sys.platform)
+                    or not supports_platform(pkg.get("cpu"), node_arch())
+                )
+            if not same:
+                return "node_modules does not match package-lock.json"
+        if any(key not in wanted for key in found):
+            return "node_modules does not match package-lock.json"
+    return venv_problem(repo_root)
+
+
+def venv_problem(repo_root: str) -> Optional[str]:
+    return None if venv_matches(repo_root) else ".venv does not match uv.lock"
+
+
+def venv_matches(repo_root: str) -> bool:
+    """Whether each package in .venv has a version uv.lock names. A checkout with no .venv holds nothing stale."""
+    try:
+        with open(os.path.join(repo_root, "uv.lock"), "r", encoding="utf-8") as fh:
+            lock = fh.read()
+    except OSError:
+        return True
+
+    def plain(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    versions: Dict[str, Set[str]] = {}
+    for block in lock.split("[[package]]")[1:]:
+        name = re.search(r'^name = "([^"]+)"$', block, re.MULTILINE)
+        if name is None:
+            continue
+        allowed = versions.setdefault(plain(name.group(1)), set())
+        version = re.search(r'^version = "([^"]+)"$', block, re.MULTILINE)
+        if version is not None:
+            allowed.add(version.group(1))
+    lib = os.path.join(repo_root, ".venv", "lib")
+    for python in list_names(lib):
+        for entry in list_names(os.path.join(lib, python, "site-packages")):
+            installed = re.match(r"^(.+?)-([^-]+)\.dist-info$", entry)
+            if installed is None:
+                continue
+            known = versions.get(plain(installed.group(1)))
+            if known is None or (known and installed.group(2) not in known):
+                return False
+    return True
+
+
+class Records:
+    """The saved passes for this checkout."""
+
+    def __init__(
+        self, folder: str, code: CodeReader, tree: str, not_added: str, inputs: Optional[Dict[str, Any]]
+    ) -> None:
+        self.folder = folder
+        self.not_added = not_added
+        self.inputs = inputs
+        self.code = code
+        self.tree = tree
+        self.dir = os.path.join(folder, tree)
+        node = command_output(["node", "--version"])
+        self.runtimes = {"node": node.lstrip("v") if node else "none", "python": platform.python_version()}
+        self.platform = f"{sys.platform}-{node_arch()}"
+        self.host = socket.gethostname().split(".")[0]
+        self.require_all = os.environ.get("CHECK_REQUIRE_ALL", "")
+        # A job may install node_modules, so a checkout without it is judged when a pass is saved. A stale .venv never
+        # waits.
+        self.had_packages = os.path.exists(os.path.join(code.repo_root, "node_modules"))
+        self.problem = packages_problem(code.repo_root) if self.had_packages else venv_problem(code.repo_root)
+        self.waiting: List[Dict[str, Any]] = []
+        self.unsaved = False
+        self.pruned = False
+        self.last_save = time.monotonic()
+
+    def path_for(self, name: str) -> str:
+        # A job that asks Git for its files does not see one that is not added, so its pass counts only in that state.
+        state: List[Any] = [] if self.inputs is None else [self.inputs]
+        state += [self.not_added] if self.not_added else []
+        key = json.dumps(
+            [name, self.platform, self.runtimes["node"], self.runtimes["python"], *state],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        return os.path.join(self.dir, hashlib.sha256(key.encode("utf-8")).hexdigest() + ".json")
+
+    def find(self, job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The saved pass for a job. A pass that skipped tests counts only where the same tests would be skipped."""
+        if job["installed"]:
+            return None
+        rec = read_json(self.path_for(job["name"]))
+        if (
+            not isinstance(rec, dict)
+            or rec.get("schema") != RECORD_SCHEMA
+            or rec.get("tree") != self.tree
+            or rec.get("name") != job["name"]
+            or not isinstance(rec.get("counts"), dict)
+        ):
+            return None
+        # A strict run fails where a loose one skips for a missing tool, so its pass covers both.
+        same_skips = rec["host"] == self.host and rec["require_all"] in (self.require_all, "1")
+        if rec["counts"]["skipped"] > 0 and not same_skips:
+            return None
+        return rec
+
+    def add(self, rec: Dict[str, Any]) -> None:
+        job = rec["job"]
+        if job["installed"]:
+            return
+        self.waiting.append(
+            {
+                "schema": RECORD_SCHEMA,
+                "tree": self.tree,
+                "name": job["name"],
+                "entry": job["entry_name"],
+                "target": job["target_key"],
+                "platform": self.platform,
+                "runtimes": self.runtimes,
+                **({} if self.inputs is None else {"inputs": self.inputs}),
+                "require_all": self.require_all,
+                "counts": rec["counters"],
+                "duration_ms": round(rec["elapsed_s"] * 1000),
+                "ended_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "host": self.host,
+            }
+        )
+        if time.monotonic() - self.last_save >= SAVE_INTERVAL_S:
+            self.save()
+
+    def forget(self, name: str) -> None:
+        self.waiting = [r for r in self.waiting if r["name"] != name]
+        try:
+            os.unlink(self.path_for(name))
+        except OSError:
+            pass
+
+    def save(self, last: bool = False) -> None:
+        self.last_save = time.monotonic()
+        if not self.waiting:
+            return
+        same = self.problem is None and self.code.tree() == self.tree and self.code.not_added() == self.not_added
+        if self.problem is None and not same:
+            self.problem = "files changed during the run"
+        if self.problem is None:
+            mismatch = packages_problem(self.code.repo_root)
+            # A later job may still install the packages, so these passes wait.
+            if mismatch is not None and not self.had_packages and not last and venv_matches(self.code.repo_root):
+                return
+            self.problem = mismatch
+        if self.problem is None:
+            try:
+                os.makedirs(self.dir, mode=0o700, exist_ok=True)
+                for rec in self.waiting:
+                    path = self.path_for(rec["name"])
+                    tmp = f"{path}.{os.getpid()}.tmp"
+                    try:
+                        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            fh.write(json.dumps(rec) + "\n")
+                        os.replace(tmp, path)
+                    except OSError:
+                        remove_link_safe(tmp)
+                        raise
+            except OSError:
+                self.problem = f"cannot write to {self.folder}"
+        if self.problem is not None:
+            self.unsaved = True
+        elif not self.pruned:
+            self.prune()
+        self.waiting = []
+
+    def prune(self) -> None:
+        self.pruned = True
+        raw = os.environ.get("TEST_RECORDS_DAYS", "")
+        days = int(raw) if re.fullmatch(r"[1-9][0-9]{0,5}", raw) else 30
+        for name in list_names(self.folder):
+            path = os.path.join(self.folder, name)
+            if name == self.tree or not re.fullmatch(r"[0-9a-f]{40,64}", name):
+                continue
+            try:
+                if os.lstat(path).st_mtime < time.time() - days * DAY_S:
+                    remove_link_safe(path)
+            except OSError:
+                pass
+
+    def finish(self) -> Optional[str]:
+        """Save what is left. Returns why passes were not saved, or None."""
+        self.save(last=True)
+        self.code.close()
+        return self.problem if self.unsaved else None
+
+
+def read_inputs(inputs: Dict[str, List[str]]) -> Dict[str, Dict[str, Optional[str]]]:
+    """What the plan says its tests depend on outside the code: each program's version, a digest of each setting."""
+    settings = {name: os.environ.get(name) for name in inputs.get("env", [])}
+    # A program written for Node, such as pi, would otherwise leave a compile cache in the caller's temporary folder.
+    env = {**os.environ, "NODE_DISABLE_COMPILE_CACHE": "1"}
+    return {
+        "programs": {name: command_output([name, "--version"], env) for name in inputs.get("programs", [])},
+        "env": {
+            name: None if value is None else hashlib.sha256(os.fsencode(value)).hexdigest()
+            for name, value in settings.items()
+        },
+    }
+
+
+def open_records(
+    repo_root: str, plan_inputs: Optional[Dict[str, List[str]]], owned_paths: Set[str]
+) -> Optional[Records]:
+    """The saved passes, or None when this is not a Git checkout or saving is off."""
+    folder = records_folder()
+    if folder is None:
+        return None
+    code = CodeReader(repo_root)
+    tree = code.tree() if code.dir is not None else None
+    not_added = code.not_added() if tree else None
+    if not tree or not_added is None:
+        code.close()
+        return None
+    inputs = None if plan_inputs is None else read_inputs(plan_inputs)
+    records = Records(folder, code, tree, not_added, inputs)
+    for path in sorted(owned_paths):
+        if is_inside_dir(canonical_path(path), canonical_path(folder)):
+            records.problem = f"{folder} is inside {path}, which this run deletes"
+    return records
+
+
+def ended_at(rec: Dict[str, Any]) -> float:
+    return datetime.fromisoformat(rec["ended_at"].replace("Z", "+00:00")).timestamp()
+
+
+def fmt_age(seconds_ago: float) -> str:
+    seconds = max(1, round(seconds_ago))
+    if seconds < 90:
+        value, unit = seconds, "second"
+    elif seconds < 5400:
+        value, unit = round(seconds / 60), "minute"
+    elif seconds < 129_600:
+        value, unit = round(seconds / 3600), "hour"
+    else:
+        value, unit = round(seconds / DAY_S), "day"
+    return f"{value} {unit}" + ("" if value == 1 else "s")
+
+
+# ---------------------------------------------------------------------------
+# Main pool orchestration
+# ---------------------------------------------------------------------------
+
+
+# What script/test made, until the first job may use it. A fault before then removes it.
+start_owned: List[str] = []
+
+
+def repeat_lines(output: str) -> List[str]:
+    """What a unittest job said about tests that another job runs too."""
+    lines = []
+    for row in re.findall(r"^test-pool-repeat (\[.*\])$", output, re.MULTILINE):
+        try:
+            name, file, first, place, imported, count = json.loads(row)
+        except ValueError:
+            continue
+        # A test can print such a line too.
+        if not all(isinstance(field, str) for field in (name, file, first, place)) or not isinstance(count, int):
+            continue
+        file, place = (os.path.relpath(canonical_path(p), canonical_path(REPO_ROOT)) for p in (file, place))
+        key = "test_pool_repeat_imported" if imported else "test_pool_repeat_inherited"
+        lines.append(fmt(key, case=name, file=file, count=count, first=first, place=place))
+    return lines
+
+
+def run_pool() -> int:
+    # Install stop handlers on the first executable lines of the pool.
+    stop_events: List[str] = []
+    stop_signal: Optional[str] = None
+    second_stop = False
+
+    def handle_stop(signum: int, _frame: Any) -> None:
+        try:
+            name = signal.Signals(signum).name
+        except ValueError:
+            name = "SIGTERM"
+        stop_events.append(name)
+
+    signal.signal(signal.SIGINT, handle_stop)
+    signal.signal(signal.SIGTERM, handle_stop)
+    if os.environ.get("TEST_POOL_HUP_IGNORED") == "1" or signal.getsignal(signal.SIGHUP) == signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    else:
+        signal.signal(signal.SIGHUP, handle_stop)
+
+    program = os.path.basename(SELF_PATH)
+    raw_argv = sys.argv[1:]
+    raw_own_paths: List[str] = []
+    idx_own = 0
+    while idx_own + 1 < len(raw_argv):
+        option, value = raw_argv[idx_own : idx_own + 2]
+        if option not in ("--run-root", "--own", "--only", "--results-fd"):
+            idx_own += 1
+            continue
+        idx_own += 2
+        # script/test gives absolute paths. Anything else could name a folder it did not make.
+        if option == "--own" and os.path.isabs(value):
+            raw_own_paths.append(value)
+    start_owned.extend(raw_own_paths)
+
+    def cleanup_raw_own() -> None:
+        for own_p in raw_own_paths:
+            remove_link_safe(os.path.abspath(own_p))
+
+    opts, arg_err = parse_args(raw_argv)
+    if opts is not None and opts["results_fd"] is not None:
+        try:
+            os.fstat(opts["results_fd"])
+        except (OSError, OverflowError):
+            arg_err = "--results-fd names a descriptor that is not open"
+    if arg_err or opts is None:
+        sys.stderr.write(fmt("test_pool_invalid_arg", detail=arg_err or "invalid arguments") + "\n")
+        sys.stderr.write(fmt("test_pool_usage", program=program) + "\n")
+        cleanup_raw_own()
+        return 2
+
+    run_root = os.path.abspath(opts["run_root"])
+    if not os.path.isdir(run_root):
+        sys.stderr.write(fmt("test_pool_invalid_arg", detail=f"--run-root does not exist: {opts['run_root']}") + "\n")
+        sys.stderr.write(fmt("test_pool_usage", program=program) + "\n")
+        cleanup_raw_own()
+        return 2
+
+    owned_set = {os.path.abspath(p) for p in opts["own"]}
+
+    def is_owned(path: str) -> bool:
+        """Whether a path is owned, also when it is named another way, such as through a linked parent."""
+        if path in owned_set:
+            return True
+        ident = folder_identity(path)
+        return ident is not None and any(folder_identity(p) == ident for p in owned_set)
+
+    run_root_owned = is_owned(run_root)
+    recorded: Dict[str, FolderId] = {}
+    record_folder(recorded, run_root)
+    for own_p in sorted(owned_set):
+        record_folder(recorded, own_p)
+    # Owned names of a folder recorded under another name go with that folder, never on their own.
+    start_idents = set(recorded.values())
+    aliases = {p for p in owned_set if p not in recorded and folder_identity(p) in start_idents}
+
+    plan, plan_err, plan_path = load_and_validate_plan(REPO_ROOT)
+    if plan_err or plan is None:
+        sys.stderr.write(fmt("test_pool_invalid_plan", path=plan_path, detail=plan_err or "invalid plan") + "\n")
+        cleanup_raw_own()
+        return 2
+
+    eligible = [j for j in plan["jobs"] if opts["installed"] or not j["installed"]]
+    eligible_by_name = {j["name"]: j for j in eligible}
+    eligible_entries: Dict[str, List[str]] = {}
+    for j in eligible:
+        eligible_entries.setdefault(j["entry_name"], []).append(j["name"])
+
+    if opts["only"]:
+        selected_set: Set[str] = set()
+        queue: List[str] = []
+        for target in opts["only"]:
+            if target in eligible_by_name:
+                queue.append(target)
+            elif target in eligible_entries:
+                queue.extend(eligible_entries[target])
+            else:
+                sys.stderr.write(fmt("test_pool_invalid_arg", detail=f'unknown --only target "{target}"') + "\n")
+                sys.stderr.write(fmt("test_pool_usage", program=program) + "\n")
+                cleanup_raw_own()
+                return 2
+        while queue:
+            jname = queue.pop(0)
+            if jname in selected_set:
+                continue
+            selected_set.add(jname)
+            job = eligible_by_name.get(jname)
+            if job:
+                for dep in job["deps"]:
+                    if dep in eligible_by_name and dep not in selected_set:
+                        queue.append(dep)
+        for j in eligible:
+            if j["finally"]:
+                selected_set.add(j["name"])
+    else:
+        selected_set = {j["name"] for j in eligible}
+
+    selected_regular = [j for j in eligible if not j["finally"] and j["name"] in selected_set]
+    selected_finally = [j for j in eligible if j["finally"] and j["name"] in selected_set]
+    records = open_records(REPO_ROOT, plan["inputs"], owned_set)
+    saved: Dict[str, Dict[str, Any]] = {}
+    if records is not None and not opts["fresh"]:
+        for j in selected_regular + selected_finally:
+            kept = records.find(j)
+            if kept is not None:
+                saved[j["name"]] = kept
+        # A job another one waits for may make something that job needs, so it runs beside it.
+        needed = [j for j in selected_regular if j["name"] not in saved]
+        for j in needed:
+            for dep in j["deps"]:
+                if saved.pop(dep, None) is not None:
+                    needed.append(eligible_by_name[dep])
+    regular_jobs = [j for j in selected_regular if j["name"] not in saved]
+    saved_regular = [j for j in selected_regular if j["name"] in saved]
+    # Final jobs check what the other jobs did, so they run whenever one of those does.
+    finally_jobs = [j for j in selected_finally if regular_jobs or j["name"] not in saved]
+    saved_jobs = saved_regular + [j for j in selected_finally if j not in finally_jobs]
+    nothing_to_run = bool(saved_jobs) and not regular_jobs and not finally_jobs
+    leased_cores, worker_limit = resolve_worker_budget(REPO_ROOT)
+    saved_durations = load_durations_cache(REPO_ROOT)
+
+    # What the run root holds before the pool adds to it, such as folders script/test made.
+    run_root_before = set(list_names(run_root))
+    logs_dir = os.path.join(run_root, "logs")
+    jobs_dir = os.path.join(run_root, "jobs")
+    logs_before = set(list_names(logs_dir))
+    jobs_before = set(list_names(jobs_dir))
+    os.makedirs(logs_dir, mode=0o700, exist_ok=True)
+    os.makedirs(jobs_dir, mode=0o700, exist_ok=True)
+    os.chmod(logs_dir, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+    os.chmod(jobs_dir, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+    record_folder(recorded, logs_dir)
+    record_folder(recorded, jobs_dir)
+
+    # From here the end of the run removes what it owns, because jobs may still use it.
+    start_owned.clear()
+    run_start = time.monotonic()
+    total_regular = len(regular_jobs)
+    if nothing_to_run:
+        passes = [saved[j["name"]] for j in saved_jobs]
+        last = max(passes, key=ended_at)
+        write_out(
+            fmt(
+                "test_pool_recorded_all",
+                jobs=len(passes),
+                tests=sum(counted_tests(r["counts"]["tests"], r["counts"]["screens"])[0] for r in passes),
+                age=fmt_age(time.time() - ended_at(last)),
+                host=last["host"],
+            )
+        )
+    else:
+        if saved_jobs:
+            write_out(
+                fmt(
+                    "test_pool_recorded_some",
+                    covered=len(saved_jobs),
+                    jobs=len(selected_regular) + len(selected_finally),
+                    rest=len(regular_jobs) + len(finally_jobs),
+                )
+            )
+        if records is not None and records.not_added:
+            write_out(fmt("test_pool_not_added"))
+        write_out(fmt("test_pool_start", jobs=total_regular, workers=worker_limit, cores=leased_cores))
+
+    base_env = dict(os.environ)
+    for k in FORBIDDEN_GIT_ENV:
+        base_env.pop(k, None)
+    base_env.pop("NODE_TEST_CONTEXT", None)
+    # A pool that a job starts saves its own passes only when that job asks it to.
+    base_env["TEST_RECORDS_DIR"] = ""
+
+    active: Dict[str, Dict[str, Any]] = {}
+    results: Dict[str, Dict[str, Any]] = {
+        j["name"]: {"job": j, "passed": True, "counters": saved[j["name"]]["counts"]} for j in saved_jobs
+    }
+    ran_list: List[Dict[str, Any]] = []
+    not_started: List[Dict[str, str]] = []
+    tmp_snapshots: Dict[str, Dict[str, Any]] = {}
+    repeats: List[str] = []
+    job_counter = 0
+    job_folder_names: Dict[str, str] = {}
+
+    def drain_stop_events() -> None:
+        nonlocal stop_signal, second_stop
+        while stop_events:
+            sig = stop_events.pop(0)
+            if stop_signal is None:
+                stop_signal = sig
+                for info in list(active.values()):
+                    try:
+                        if info["proc"].stdin:
+                            info["proc"].stdin.write(f"SIGNAL {sig}\n".encode("utf-8"))
+                            info["proc"].stdin.flush()
+                    except OSError:
+                        pass
+            else:
+                second_stop = True
+                for info in list(active.values()):
+                    try:
+                        if info["proc"].stdin:
+                            info["proc"].stdin.write(b"KILL\n")
+                            info["proc"].stdin.flush()
+                    except OSError:
+                        pass
+
+    def sort_key(job: Dict[str, Any]) -> Tuple[int, float, int]:
+        if job["name"] in saved_durations:
+            return (0, -saved_durations[job["name"]], job["plan_index"])
+        if job["cost"] is not None:
+            return (1, -job["cost"], job["plan_index"])
+        if job["file_size"] > 0:
+            return (2, -float(job["file_size"]), job["plan_index"])
+        return (3, 0.0, job["plan_index"])
+
+    def format_raw_outcome(code: Optional[int], sig: Optional[str]) -> str:
+        if sig:
+            return f"signal {sig}"
+        return f"exit {code if code is not None else 1}"
+
+    def launch_job(job: Dict[str, Any], effective_slots: int) -> Optional[str]:
+        """Start a job. Returns why it failed when its folder cannot be made, or None."""
+        nonlocal job_counter
+        job_counter += 1
+        idx = job_counter
+        job_dir = os.path.join(jobs_dir, str(idx))
+        job_folder_names[str(idx)] = job["name"]
+        tmp_dir = os.path.join(job_dir, "tmp")
+        home_dir = os.path.join(job_dir, "home")
+        log_path = os.path.join(logs_dir, f"{idx}.log")
+
+        env = dict(base_env)
+        env.update(job["env"])
+        env["TMPDIR"] = tmp_dir
+        env["HOME"] = home_dir
+        if job["slots"] > 1:
+            # Without a lease, a job that may use every slot keeps its own runner's default.
+            if has_lease() or effective_slots < worker_limit:
+                env["TEST_LEASE_CORES"] = str(effective_slots)
+            if "TEST_FILES_PER_CORE" not in job["env"]:
+                env.pop("TEST_FILES_PER_CORE", None)
+
+        env_path = os.path.join(job_dir, "env.json")
+        try:
+            os.makedirs(tmp_dir, mode=0o700, exist_ok=True)
+            os.makedirs(home_dir, mode=0o700, exist_ok=True)
+            for created in (job_dir, tmp_dir, home_dir):
+                record_folder(recorded, created)
+            with open(env_path, "w", encoding="utf-8") as fh:
+                json.dump(env, fh)
+            os.chmod(env_path, 0o600)
+        except OSError as err:
+            # Something else holds the name, so it is a leftover and not this job's folder.
+            if job_dir not in recorded:
+                del job_folder_names[str(idx)]
+            outcome = f"no job folder: {errno.errorcode.get(err.errno or 0, 'error')}"
+            write_out(fmt("test_pool_job_fail", seconds=fmt_seconds(0), name=job["name"], outcome=outcome))
+            rec: Dict[str, Any] = {"job": job, "passed": False, "outcome": outcome, "elapsed_s": 0.0}
+            rec.update(counters=parse_job_counters(""), leftovers=[], leftover_pids=[])
+            results[job["name"]] = rec
+            ran_list.append(rec)
+            if records is not None:
+                records.forget(job["name"])
+            return outcome
+
+        quiet_seconds = quiet_limit() if job["kind"] == "node-test" else 0
+        proc = subprocess.Popen(
+            [sys.executable, SELF_PATH, "--internal-leader", log_path, job["cwd"], env_path, str(quiet_seconds), "--"]
+            + job["argv"],
+            cwd=job["cwd"],
+            env=os.environ.copy(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        active[job["name"]] = {
+            "job": job,
+            "proc": proc,
+            "effective_slots": effective_slots,
+            "tmp_dir": tmp_dir,
+            "log_path": log_path,
+            "quiet_seconds": quiet_seconds,
+            "start_s": time.monotonic(),
+        }
+        if second_stop:
+            try:
+                if proc.stdin:
+                    proc.stdin.write(b"KILL\n")
+                    proc.stdin.flush()
+            except OSError:
+                pass
+        elif stop_signal is not None and not job["finally"]:
+            try:
+                if proc.stdin:
+                    proc.stdin.write(f"SIGNAL {stop_signal}\n".encode("utf-8"))
+                    proc.stdin.flush()
+            except OSError:
+                pass
+
+        return None
+
+    def finish_job(jname: str) -> Dict[str, Any]:
+        # Remove from active before reaping leader.
+        info = active.pop(jname)
+        proc: subprocess.Popen[bytes] = info["proc"]
+        job = info["job"]
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        leader_out_bytes = b""
+        if proc.stdout:
+            try:
+                leader_out_bytes = proc.stdout.read()
+            except OSError:
+                leader_out_bytes = b""
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        lcode = proc.wait()
+        elapsed_s = time.monotonic() - info["start_s"]
+
+        parsed = None
+        try:
+            lines_out = leader_out_bytes.decode("utf-8", errors="replace").strip().splitlines()
+            if lines_out:
+                candidate = json.loads(lines_out[-1])
+                if isinstance(candidate, dict) and ("code" in candidate or "signal" in candidate):
+                    parsed = candidate
+        except Exception:
+            parsed = None
+
+        report_missing = parsed is None
+        code = (lcode if lcode > 0 else 1) if report_missing else parsed.get("code")
+        sig = None if report_missing else parsed.get("signal")
+        leftover_pids = (
+            parsed.get("leftoverPids", [])
+            if isinstance(parsed, dict) and isinstance(parsed.get("leftoverPids"), list)
+            else []
+        )
+
+        try:
+            with open(info["log_path"], "r", encoding="utf-8", errors="replace") as fh:
+                output = fh.read()
+        except OSError:
+            output = ""
+
+        if job["kind"] == "unittest":
+            repeats.extend(repeat_lines(output))
+        counters = parse_job_counters(output)
+        leftovers = list_relative_entries(info["tmp_dir"])
+        quiet = parsed is not None and parsed.get("quiet") is True
+        raw_outcome = "leader failed" if report_missing else format_raw_outcome(code, sig)
+        if quiet:
+            raw_outcome = f"quiet for {info['quiet_seconds']}s"
+        tmp_snapshots[jname] = {
+            "tmp_dir": info["tmp_dir"],
+            "initial": set(leftovers),
+            "outcome": raw_outcome,
+        }
+
+        passed = (not report_missing) and not quiet and code == 0 and sig is None
+        outcome = raw_outcome
+        expect_short = False
+        counted, counted_key = counted_tests(counters["tests"], counters["screens"])
+
+        if passed and leftover_pids:
+            passed = False
+            outcome = "leftover processes"
+        if passed and job["expect"] is not None and counted < job["expect"]:
+            passed = False
+            outcome = "short count"
+            expect_short = True
+        if passed and leftovers:
+            passed = False
+            outcome = "leftover files"
+
+        sec = fmt_seconds(elapsed_s)
+        skipped_checks = [line for line in output.splitlines() if _SKIPPED_CHECK_RE.match(line)] if passed else []
+        if passed:
+            write_out(fmt("test_pool_job_ok", seconds=sec, name=jname))
+            for line in skipped_checks:
+                write_out(fmt("test_pool_job_skipped_check", name=jname, line=line))
+        else:
+            write_out(fmt("test_pool_job_fail", seconds=sec, name=jname, outcome=outcome))
+            if output:
+                write_out(fmt("test_pool_job_output_header", name=jname, outcome=outcome, seconds=sec))
+                sys.stdout.write(output if output.endswith("\n") else output + "\n")
+                sys.stdout.flush()
+        if quiet:
+            write_out(fmt("test_pool_quiet", name=jname, seconds=info["quiet_seconds"]))
+        if leftovers:
+            write_out(fmt("test_pool_leftovers_files", name=jname, outcome=raw_outcome, files=", ".join(leftovers)))
+        if leftover_pids:
+            write_out(
+                fmt("test_pool_leftovers_processes", name=jname, pids=", ".join(str(p) for p in leftover_pids))
+            )
+        if expect_short:
+            write_out(fmt(counted_key, name=jname, actual=counted, expected=job["expect"]))
+
+        rec = {
+            "job": job,
+            "passed": passed,
+            "outcome": outcome,
+            "elapsed_s": elapsed_s,
+            "counters": counters,
+            "leftovers": leftovers,
+            "leftover_pids": leftover_pids,
+        }
+        results[jname] = rec
+        ran_list.append(rec)
+        # A pass that skipped a checker is not a full one.
+        if records is not None:
+            if passed and not skipped_checks:
+                records.add(rec)
+            else:
+                records.forget(jname)
+        return rec
+
+    # Schedule regular jobs.
+    pending: List[str] = [j["name"] for j in regular_jobs]
+    failed_or_skipped: Dict[str, str] = {}
+    used_slots = 0
+    used_checker_slots = 0
+
+    while True:
+        drain_stop_events()
+
+        # Reap any finished leaders.
+        for jname in list(active.keys()):
+            if active[jname]["proc"].poll() is not None:
+                eff = active[jname]["effective_slots"]
+                is_chk = active[jname]["job"]["checker"]
+                rec = finish_job(jname)
+                used_slots -= eff
+                if is_chk:
+                    used_checker_slots -= eff
+                if not rec["passed"]:
+                    failed_or_skipped[jname] = rec["outcome"]
+
+        # Prune dependency-blocked jobs.
+        pruned = True
+        while pruned:
+            pruned = False
+            for jname in list(pending):
+                job = eligible_by_name[jname]
+                failed_dep = next((d for d in job["deps"] if d in failed_or_skipped), None)
+                if failed_dep is not None:
+                    pending.remove(jname)
+                    reason = f"dependency failed: {failed_dep}"
+                    failed_or_skipped[jname] = reason
+                    not_started.append({"name": jname, "reason": reason})
+                    pruned = True
+
+        if stop_signal is not None:
+            for jname in list(pending):
+                pending.remove(jname)
+                not_started.append({"name": jname, "reason": "stopped"})
+            if not active:
+                break
+            time.sleep(0.02)
+            continue
+
+        if not pending and not active:
+            break
+
+        ready = [
+            eligible_by_name[jname]
+            for jname in pending
+            if all((d not in selected_set) or results.get(d, {}).get("passed") is True for d in eligible_by_name[jname]["deps"])
+        ]
+        ready.sort(key=sort_key)
+
+        launched_any = False
+        for job in ready:
+            eff = min(job["slots"], leased_cores, worker_limit) if job["checker"] else min(job["slots"], worker_limit)
+            if used_slots + eff > worker_limit:
+                continue
+            if job["checker"] and used_checker_slots + eff > leased_cores:
+                continue
+            pending.remove(job["name"])
+            used_slots += eff
+            if job["checker"]:
+                used_checker_slots += eff
+            fault = launch_job(job, eff)
+            if fault is not None:
+                failed_or_skipped[job["name"]] = fault
+                used_slots -= eff
+                used_checker_slots -= eff if job["checker"] else 0
+            launched_any = True
+
+        if not launched_any:
+            time.sleep(0.02)
+
+    # Run `finally` jobs sequentially in plan order unless second stop arrived.
+    for job in finally_jobs:
+        drain_stop_events()
+        if second_stop:
+            break
+        eff = min(job["slots"], leased_cores, worker_limit) if job["checker"] else min(job["slots"], worker_limit)
+        launch_job(job, eff)
+        while job["name"] in active:
+            drain_stop_events()
+            if active[job["name"]]["proc"].poll() is not None:
+                finish_job(job["name"])
+                break
+            time.sleep(0.02)
+
+    # Group-level expect check when all members ran and no stop interrupted.
+    groups = []
+    if stop_signal is None:
+        for ge in plan["group_expects"]:
+            if not all(m in results for m in ge["member_names"]):
+                continue
+            total, total_key = counted_tests(
+                sum(results[m]["counters"]["tests"] for m in ge["member_names"]),
+                sum(results[m]["counters"]["screens"] for m in ge["member_names"]),
+            )
+            passed = total >= ge["expected"]
+            groups.append(
+                {"entry": ge["entry_name"], "expected": ge["expected"], "actual": total, "passed": passed}
+            )
+            if not passed:
+                write_out(fmt(total_key, name=ge["entry_name"], actual=total, expected=ge["expected"]))
+
+    # Second pass: late leftover files written after job exit.
+    failed_jobs = {r["job"]["name"] for r in ran_list if not r["passed"]}
+    late_leftovers_found = False
+    late_leftovers_unexplained = False
+    for jname, snap in tmp_snapshots.items():
+        after_entries = list_relative_entries(snap["tmp_dir"])
+        late = [e for e in after_entries if e not in snap["initial"]]
+        if late:
+            late_leftovers_found = True
+            if jname not in failed_jobs:
+                late_leftovers_unexplained = True
+            if records is not None:
+                records.forget(jname)
+            write_out(fmt("test_pool_leftovers_late", name=jname, outcome=snap["outcome"], files=", ".join(late)))
+
+    # Third pass: files written into the run root or a job folder, outside every TMPDIR and HOME.
+    canonical_owned = [canonical_path(p) for p in owned_set]
+
+    def holds_owned(path: str) -> bool:
+        """Whether a real folder holds an owned path, under the names given or with linked folders resolved.
+
+        A file or link left at that name is a leftover."""
+        try:
+            if not stat.S_ISDIR(os.lstat(path).st_mode):
+                return False
+        except OSError:
+            return False
+        if any(is_inside_dir(path, p) for p in owned_set):
+            return True
+        real = canonical_path(path)
+        return any(is_inside_dir(real, p) for p in canonical_owned)
+
+    def strays(folder: str, prefix: str, expected: Set[str]) -> List[str]:
+        """Leftover entries. One that holds an owned path, such as a folder a job made for one, is looked into."""
+        found: List[str] = []
+        for n in list_names(folder):
+            path = os.path.join(folder, n)
+            if n in expected or is_owned(path):
+                continue
+            if holds_owned(path):
+                found += strays(path, f"{prefix}{n}/", set())
+            else:
+                found.append(prefix + n)
+        return found
+
+    run_folder_leftovers_found = False
+    for idx, jname in job_folder_names.items():
+        found = strays(os.path.join(jobs_dir, idx), f"jobs/{idx}/", {"tmp", "home", "env.json"})
+        if found:
+            run_folder_leftovers_found = True
+            write_out(fmt("test_pool_leftovers_job_folder", name=jname, files=", ".join(found)))
+    # The run root's own top level is checked only when the pool owns it, so a shared folder's other files never count.
+    found = strays(run_root, "", run_root_before | {"logs", "jobs"}) if run_root_owned else []
+    found += strays(jobs_dir, "jobs/", jobs_before | set(job_folder_names))
+    found += strays(logs_dir, "logs/", logs_before | {f"{idx}.log" for idx in job_folder_names})
+    if found:
+        run_folder_leftovers_found = True
+        write_out(fmt("test_pool_leftovers_run_folder", files=", ".join(found)))
+
+    # Link-safe cleanup that leaves in place any folder moved or replaced during the run.
+    recorded_idents = set(recorded.values())
+    folder_reports = remove_recorded_folders(
+        recorded,
+        set() if run_root_owned else {run_root},
+        sorted(
+            p for p in owned_set if p not in recorded and p not in aliases and folder_identity(p) not in recorded_idents
+        ),
+        {os.path.join(jobs_dir, idx): name for idx, name in job_folder_names.items()},
+    )
+    for line in folder_reports:
+        sys.stderr.write(line + "\n")
+    sys.stderr.flush()
+
+    not_saved: Optional[str] = None
+    if records is not None:
+        # A fault no failed job explains may belong to any job, so it leaves no pass to trust. A late file in a failed
+        # job's folder is that job's. A failed closing job checks again next time, since a job that failed has to run
+        # again.
+        job_failed = any(not r["job"]["finally"] and not r["passed"] for r in ran_list)
+        final_failed = not job_failed and any(r["job"]["finally"] and not r["passed"] for r in ran_list)
+        short_group = any(not group["passed"] for group in groups)
+        leftovers = late_leftovers_unexplained or run_folder_leftovers_found or bool(folder_reports)
+        if final_failed or short_group or leftovers:
+            for jname in results:
+                records.forget(jname)
+        not_saved = records.finish()
+
+    # Save passing job durations atomically.
+    if stop_signal is None:
+        updates = {rec["job"]["name"]: round(rec["elapsed_s"], 2) for rec in ran_list if rec["passed"]}
+        save_durations_cache(REPO_ROOT, saved_durations, updates)
+
+    total_elapsed_s = time.monotonic() - run_start
+    totals = {
+        "tests": sum(r["counters"]["tests"] for r in ran_list),
+        "pass": sum(r["counters"]["pass"] for r in ran_list),
+        "fail": sum(r["counters"]["fail"] for r in ran_list),
+        "cancelled": sum(r["counters"]["cancelled"] for r in ran_list),
+        "skipped": sum(r["counters"]["skipped"] for r in ran_list),
+        "screens": sum(r["counters"]["screens"] for r in ran_list),
+        "screens_pass": sum(r["counters"]["screens_pass"] for r in ran_list),
+        "screens_fail": sum(r["counters"]["screens_fail"] for r in ran_list),
+    }
+
+    regular_ran_count = sum(1 for r in ran_list if not r["job"]["finally"])
+    if not nothing_to_run:
+        write_out(
+            fmt(
+                "test_pool_summary_jobs",
+                ran=regular_ran_count,
+                total=total_regular,
+                workers=worker_limit,
+                seconds=fmt_seconds(total_elapsed_s),
+            )
+        )
+    if totals["tests"] > 0:
+        write_out(
+            fmt(
+                "test_pool_summary_tests",
+                tests=totals["tests"],
+                **{"pass": totals["pass"]},
+                fail=totals["fail"],
+                cancelled=totals["cancelled"],
+                skipped=totals["skipped"],
+            )
+        )
+    if totals["screens"] > 0:
+        write_out(
+            fmt(
+                "test_pool_summary_screens",
+                screens=totals["screens"],
+                **{"pass": totals["screens_pass"]},
+                fail=totals["screens_fail"],
+            )
+        )
+
+    for line in repeats:
+        write_out(line)
+
+    if ran_list:
+        slowest = sorted(ran_list, key=lambda r: r["elapsed_s"], reverse=True)[:10]
+        write_out(fmt("test_pool_slowest_header"))
+        for rec in slowest:
+            write_out(
+                fmt(
+                    "test_pool_slowest_row",
+                    seconds=fmt_seconds(rec["elapsed_s"]),
+                    status="ok" if rec["passed"] else "FAIL",
+                    name=rec["job"]["name"],
+                )
+            )
+
+    if opts["results_fd"] is not None:
+        jobs = [
+            {
+                "entry": row["job"]["entry_name"],
+                "name": row["job"]["name"],
+                "target": row["job"]["target_key"],
+                "passed": row["passed"],
+                "outcome": row["outcome"],
+                "duration_ms": round(row["elapsed_s"] * 1000),
+                "counts": row["counters"],
+            }
+            for row in ran_list
+        ]
+        report = {"schema": "test-results.v1", "jobs": jobs, "groups": groups, "not_started": not_started}
+        if saved_jobs:
+            report["recorded"] = [
+                {
+                    "entry": j["entry_name"],
+                    "name": j["name"],
+                    "target": j["target_key"],
+                    "passed": True,
+                    "outcome": "saved pass",
+                    **{k: saved[j["name"]][k] for k in ("duration_ms", "counts", "ended_at", "host")},
+                }
+                for j in saved_jobs
+            ]
+        with os.fdopen(opts["results_fd"], "w", encoding="utf-8") as stream:
+            json.dump(report, stream)
+            stream.write("\n")
+
+    failed_names = [r["job"]["name"] for r in ran_list if not r["passed"]]
+    if failed_names:
+        write_out(fmt("test_pool_failed_list", names=", ".join(failed_names)))
+
+    if not_started:
+        write_out(fmt("test_pool_not_started_header"))
+        for item in not_started:
+            write_out(fmt("test_pool_not_started_row", name=item["name"], reason=item["reason"]))
+
+    if not_saved is not None:
+        write_out(fmt("test_pool_not_saved", reason=not_saved))
+
+    if stop_signal is not None:
+        code = 128 + SIGNAL_NUMBERS.get(stop_signal, 15)
+        write_out(fmt("test_pool_stopped", signal=stop_signal, code=code))
+        return code
+    if (
+        failed_names
+        or not_started
+        or any(not group["passed"] for group in groups)
+        or late_leftovers_found
+        or run_folder_leftovers_found
+        or folder_reports
+    ):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--internal-leader":
+        sys.exit(run_leader(sys.argv[2:]))
+    try:
+        status = run_pool()
+    except Exception:
+        traceback.print_exc()
+        for start_path in start_owned:
+            remove_link_safe(os.path.abspath(start_path))
+        status = 1
+    sys.exit(status)

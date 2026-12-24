@@ -1,0 +1,30 @@
+#!/bin/sh
+# Prints how many test files may run at once: the cores a lease granted this run, read from
+# TEST_LEASE_CORES when it is a positive whole number, times TEST_FILES_PER_CORE. Prints nothing
+# when no valid lease is set or when TEST_FILES_PER_CORE is greater than 1 and either factor has ten or
+# more digits (avoiding 64-bit shell arithmetic overflow), so the test runner keeps its own default.
+#
+# TEST_FILES_PER_CORE is how many test files run on each leased core: 1 unless it is set to a positive whole number. A
+# suite whose files mostly wait on other processes and the network sets it higher, so its files fill the cores the
+# lease granted.
+case "${TEST_LEASE_CORES:-}" in
+  "" | 0* | *[!0123456789]*) ;;
+  *)
+    case "${TEST_FILES_PER_CORE:-}" in
+      "" | 1 | 0* | *[!0123456789]*)
+        printf '%s\n' "$TEST_LEASE_CORES"
+        ;;
+      *)
+        case "$TEST_LEASE_CORES" in
+          ??????????*) ;;
+          *)
+            case "$TEST_FILES_PER_CORE" in
+              ??????????*) ;;
+              *) printf '%s\n' "$((TEST_LEASE_CORES * TEST_FILES_PER_CORE))" ;;
+            esac
+            ;;
+        esac
+        ;;
+    esac
+    ;;
+esac

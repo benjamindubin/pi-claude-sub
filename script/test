@@ -1,0 +1,174 @@
+#!/bin/sh
+# Runs the static checks (script/check) and the tests through the standard Python test pool (script/test-pool),
+# as script/test-plan.json lists them. The tests come in three groups:
+#   credential-free   tests/core and tests/unit. Fakes stand in for the CLI, accounts and network. Always run.
+#   installed         tests/installed. They run the real CLI installed on this machine and make no model call.
+#                     Run them with --installed. A missing CLI is reported as skipped.
+#   live              script/bench, never run from here. It uses a real account.
+# Options:
+#   --installed    also run the installed-CLI tests
+#   --tests-only   skip script/check, for a CI job whose other job already ran it on the same commit
+# Any other option goes to the pool, such as --only <job> to run one job, named as the pool's output names it.
+set -eu
+
+repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$repo_root"
+
+# script/test sets the run root and the paths the pool removes. Refuse them from the
+# caller, so no argument can make the pool delete a folder this script did not create.
+for arg in "$@"; do
+  case "$arg" in
+    --own | --own=* | --run-root | --run-root=*)
+      printf '%s: %s is set by script/test and cannot be passed to it\n' "$0" "${arg%%=*}" >&2
+      exit 2
+      ;;
+  esac
+done
+
+# Detect inherited SIGHUP ignore (for example under nohup) before setting setup traps.
+if (
+  exec >/dev/null 2>&1
+  sh -c 'kill -HUP $$'
+  s=$?
+  exit "$s"
+); then
+  export TEST_POOL_HUP_IGNORED=1
+fi
+
+# The run's folder is short, so the jobs' TMPDIR paths inside it stay well within macOS's 103-byte socket path
+# limit. A sandboxed run cannot write to /tmp and uses the caller's TMPDIR instead.
+run=$(mktemp -d /tmp/pcs.XXXXXX 2>/dev/null) || run=$(mktemp -d "${TMPDIR:-/tmp}/pcs.XXXXXX")
+sock_run=""
+
+cleanup_setup() {
+  rm -rf "$run"
+  if [ -n "$sock_run" ]; then rm -rf "$sock_run"; fi
+}
+
+on_setup_stop() {
+  code=$1
+  trap - INT TERM HUP EXIT
+  cleanup_setup
+  exit "$code"
+}
+
+# A setup step that fails under set -e exits through this trap, so the run's folders go too.
+trap cleanup_setup EXIT
+trap 'on_setup_stop 130' INT
+trap 'on_setup_stop 143' TERM
+if [ "${TEST_POOL_HUP_IGNORED:-}" != "1" ]; then
+  trap 'on_setup_stop 129' HUP
+fi
+
+if ! sock_run="$(mktemp -d /tmp/bct.XXXXXX 2>/dev/null)"; then
+  # Sandboxed runs deny writing to shared /tmp; fall back to a short folder in the caller's writable TMPDIR so
+  # Unix socket paths (<sock_run>/<sub 1..3B>/bcs-12345678/s) still fit within macOS's 103-byte sun_path limit.
+  sock_run="$(python3 -c '
+import os, secrets, string, sys
+base = os.path.realpath(os.environ.get("TMPDIR") or "/tmp")
+base_len = len(os.fsencode(base))
+if base_len > 84:
+    sys.exit(f"TMPDIR {base} ({base_len} bytes) exceeds the 103-byte Unix socket limit")
+alpha = string.ascii_lowercase + string.digits
+if base_len <= 78:
+    for _ in range(256):
+        cand = os.path.join(base, "s." + "".join(secrets.choice(alpha) for _ in range(3)))
+        try:
+            os.mkdir(cand, 0o700)
+        except FileExistsError:
+            continue
+        print(cand)
+        sys.exit(0)
+else:
+    start = secrets.randbelow(len(alpha))
+    for offset in range(len(alpha)):
+        cand = os.path.join(base, alpha[(start + offset) % len(alpha)])
+        try:
+            os.mkdir(cand, 0o700)
+        except FileExistsError:
+            continue
+        print(cand)
+        sys.exit(0)
+sys.exit(f"could not create compact socket root in {base}")
+')"
+fi
+mkdir "$run/cache" "$run/guard" "$run/launch-agents" "$run/xdg-state"
+
+# npm ci empties node_modules before it installs. When node_modules is a symbolic link, as to another checkout's
+# folder, that would empty the other folder, so remove only the link and install into a real folder here.
+if ! { [ -d node_modules/@biomejs/biome ] && [ -d node_modules/typescript ] && [ -d node_modules/publint ] && [ -d node_modules/@earendil-works/pi-coding-agent ]; }; then
+  if [ -L node_modules ]; then rm node_modules; fi
+  npm ci --ignore-scripts --no-audit --no-fund --silent
+fi
+
+# A guard folder first on PATH: its claude and security record each call and fail, so a credential-free test
+# that reaches for a real CLI or the Keychain tool through PATH fails the run instead of using the real one. The
+# static checks and the installed tests run through script/test-without-guard, which takes the guard and the
+# Keychain stand-in away.
+# The run-checks job fails the run when the guard recorded a call.
+guard="$run/guard"
+for name in claude security; do
+  printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\nexit 97\n' "$name" "$guard" >"$guard/$name"
+  chmod +x "$guard/$name"
+done
+# The tests decide for themselves whether the extension runs as a delegated run, and must not read a caller's
+# overrides or the host user's ~/Library/LaunchAgents plist, launchctl, or login Keychain.
+unset PI_DELEGATED_RUN PI_CLAUDE_SUB_CATALOG_DIR PI_CLAUDE_SUB_PORT PI_CLAUDE_SUB_STATE_DIR PI_CLAUDE_SUB_SIGN_IN_FILES PI_CLAUDE_SUB_SECURITY
+# Pi's agent folder and XDG_STATE_HOME are the run's own, so no test writes the files Pi, the sandbox launcher,
+# and the live endpoints keep in the account's folders (tests/core/test_isolation.py checks both).
+PI_CODING_AGENT_DIR="$run/agent"
+mkdir -p "$PI_CODING_AGENT_DIR"
+# The test runner keeps its passes in the account's state folder, so name that folder before XDG_STATE_HOME changes.
+export TEST_RECORDS_DIR="${TEST_RECORDS_DIR-${XDG_STATE_HOME:-$HOME/.local/state}/test-records}"
+# The caches that Node and Pi's loader keep go in the run's cache folder, which no leftover check reads: a child
+# that starts a real Pi gets that folder as its TMPDIR (BRIDGE_TEST_CACHE), since the loader puts its cache there.
+XDG_STATE_HOME="$run/xdg-state"
+NODE_COMPILE_CACHE="$run/cache/node"
+BRIDGE_TEST_CACHE="$run/cache"
+BRIDGE_TEST_GUARD="$guard"
+BRIDGE_TEST_SOCKET_ROOT="$sock_run"
+PI_CLAUDE_SUB_LAUNCH_AGENTS_DIR="$run/launch-agents"
+PI_CLAUDE_SUB_LAUNCHCTL="$run/no-launchctl"
+PI_CLAUDE_SUB_SECURITY="$run/no-security"
+PATH="$guard:$PATH"
+# The pool gives each job a private HOME. The static checks fetch Ruff, mypy and Bandit through uv, so they keep
+# using the caller's uv cache instead of fetching them again on every run.
+UV_CACHE_DIR="${UV_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/uv}"
+export UV_CACHE_DIR
+export XDG_STATE_HOME PI_CODING_AGENT_DIR NODE_COMPILE_CACHE BRIDGE_TEST_CACHE BRIDGE_TEST_GUARD
+export BRIDGE_TEST_SOCKET_ROOT PI_CLAUDE_SUB_LAUNCH_AGENTS_DIR PI_CLAUDE_SUB_LAUNCHCTL PI_CLAUDE_SUB_SECURITY PATH
+
+# --tests-only runs every job except the static checks, as --only options for the pool; --installed adds the
+# installed tests. A caller's own --only already leaves the static checks out, so it is kept as given. The pool takes
+# --only and its job name as two arguments.
+tests_only=0
+installed=0
+only=0
+for arg in "$@"; do
+  case "$arg" in
+    --tests-only) tests_only=1 ;;
+    --installed) installed=1 ;;
+    --only) only=1 ;;
+  esac
+done
+if [ "$tests_only" = 1 ]; then
+  for arg in "$@"; do
+    shift
+    if [ "$arg" != "--tests-only" ]; then set -- "$@" "$arg"; fi
+  done
+  if [ "$only" = 0 ]; then
+    set -- "$@" --only core-py --only unit-py --only unit-py-host --only core-node --only unit-node
+    if [ "$installed" = 1 ]; then set -- "$@" --only installed-py; fi
+  fi
+fi
+
+# Verify the pool interpreter exists before exec (bash 3.2 with an EXIT trap turns a
+# failed exec into exit 0).
+if ! command -v python3 >/dev/null 2>&1; then
+  printf '%s: interpreter not found: python3\n' "$0" >&2
+  exit 127
+fi
+
+# Clear setup traps immediately before handing over via exec.
+trap - INT TERM HUP EXIT
+exec python3 -B "$repo_root/script/test-pool" --run-root "$run" --own "$run" --own "$sock_run" "$@"

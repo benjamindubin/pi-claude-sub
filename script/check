@@ -1,0 +1,100 @@
+#!/bin/sh
+# Static checks, run by script/test beside the tests, stopping at the first problem:
+#   format and lint   Biome for the TypeScript and JavaScript, Ruff for the Python, shfmt and ShellCheck for the
+#                     shell scripts
+#   types             TypeScript, strict, against the pinned Pi's types, and mypy, strict, for the Python
+#   package           npm metadata, packed files, the license text, Pi's resources, and publint --strict
+#   security          Semgrep for all the code, Bandit for the Python, gitleaks for secrets in the working tree,
+#                     and osv-scanner for known vulnerabilities in dependencies
+# Biome, TypeScript, publint and Pi's types are pinned dev dependencies. Ruff, mypy and Bandit run pinned through uv. A
+# missing system checker (uv, shfmt, shellcheck, gitleaks, semgrep, curl or osv-scanner) is reported as skipped,
+# never passed over silently. With CHECK_REQUIRE_ALL=1, as in CI, a missing checker fails the check.
+set -e
+cd "$(dirname "$0")/.."
+
+# Succeeds when the checker is installed. Otherwise it reports the checker as skipped, or fails under
+# CHECK_REQUIRE_ALL=1.
+have() {
+  command -v "$1" >/dev/null 2>&1 && return 0
+  if [ "${CHECK_REQUIRE_ALL:-}" = 1 ]; then
+    echo "check: $1 is not installed, and CHECK_REQUIRE_ALL=1 requires every checker" >&2
+    exit 1
+  fi
+  echo "check: skipped: $1 not installed"
+  return 1
+}
+
+shell_scripts="script/check script/test script/setup script/check-leftovers script/test-without-guard script/test-run-checks script/test-workers"
+python_code="endpoint script/core-digest script/bench script/test-plan-write"
+# The standard test kit's Python pool, checked with the kit's checker settings.
+kit_pool="script/test-pool"
+python_tests="tests"
+
+echo "check: format and lint"
+node_modules/.bin/biome ci --error-on-warnings
+if have uv; then
+  # shellcheck disable=SC2086 # the lists split into paths on purpose
+  uvx ruff@0.17.2 format --check --quiet $python_code $python_tests
+  # shellcheck disable=SC2086
+  uvx ruff@0.17.2 check --quiet $python_code $python_tests $kit_pool
+fi
+# shellcheck disable=SC2086
+if have shfmt; then shfmt -d -i 2 -ci $shell_scripts; fi
+# shellcheck disable=SC2086
+if have shellcheck; then shellcheck $shell_scripts; fi
+
+echo "check: types"
+node_modules/.bin/tsc -p tsconfig.json
+node_modules/.bin/tsc -p tsconfig.mjs.json
+# shellcheck disable=SC2086
+if have uv; then
+  # The scripts have no .py suffix, so mypy would name each one __main__: check them one at a time.
+  uvx --from mypy==2.4.0 mypy --no-error-summary endpoint $python_tests
+  for script in script/core-digest script/bench script/test-plan-write; do uvx --from mypy==2.4.0 mypy --no-error-summary "$script"; done
+  uvx --from mypy==2.4.0 mypy --no-error-summary --python-version 3.12 --disable-error-code union-attr "$kit_pool"
+fi
+
+echo "check: document tables"
+python3 -B -m unittest --quiet tests.core.test_readme_commands tests.unit.test_reference_tables
+
+echo "check: package"
+node script/check-package.mjs
+
+echo "check: secrets"
+if have gitleaks; then gitleaks dir . --no-banner --redact --log-level warn; fi
+
+echo "check: code security"
+packs="https://semgrep.dev/c/p/default"
+if have semgrep && have curl; then
+  # Semgrep downloads its default, secrets and command-injection rule packs on each run. Their license does not
+  # allow a copy in this repository. It scans the whole repository: .semgrepignore leaves out node_modules.
+  if curl -fsSI --max-time 15 "$packs" >/dev/null 2>&1; then
+    # Semgrep leaves a folder in TMPDIR, so it gets a scratch folder of its own, removed when it ends.
+    semgrep_tmp=$(mktemp -d "${TMPDIR:-/tmp}/semgrep.XXXXXXXX")
+    trap 'rm -rf "$semgrep_tmp"' EXIT
+    TMPDIR="$semgrep_tmp" semgrep scan --metrics=off --quiet --error --config p/default --config p/secrets --config p/command-injection .
+    rm -rf "$semgrep_tmp"
+    trap - EXIT
+  elif [ "${CHECK_REQUIRE_ALL:-}" = 1 ]; then
+    echo "check: Semgrep's rule packs could not be downloaded, and CHECK_REQUIRE_ALL=1 requires every checker" >&2
+    exit 1
+  else
+    echo "check: skipped: semgrep, because its rule packs could not be downloaded"
+  fi
+fi
+if have uv; then
+  # shellcheck disable=SC2086
+  uvx bandit@1.9.4 --quiet --recursive $python_code
+  # The tests run programs as subprocesses with list arguments and use assert to narrow types, so their pass
+  # skips only those rules.
+  uvx bandit@1.9.4 --quiet --recursive --skip B101,B404,B603,B607 $python_tests
+  uvx bandit@1.9.4 --quiet --skip B105,B404,B603,B607 "$kit_pool"
+fi
+
+echo "check: dependency vulnerabilities"
+if have osv-scanner; then
+  if ! report="$(osv-scanner scan source --lockfile package-lock.json 2>&1)"; then
+    echo "$report" >&2
+    exit 1
+  fi
+fi

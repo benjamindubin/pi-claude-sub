@@ -1,0 +1,368 @@
+// The extension's provider adapter against a stand-in endpoint: which headers each request carries, what an abort
+// sends, and how the total consumed reaches Pi. The stand-in answers /status as this package's endpoint, so the
+// extension uses it instead of starting the real one.
+
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { tempDir } from "./temp-dir.mjs";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const CONFIG = JSON.parse(readFileSync(join(root, "bridge.json"), "utf8"));
+const WIRE = CONFIG.envPrefix.toLowerCase();
+const INSTANCE = "a".repeat(32);
+const PREFIX = `/_pi/instance/${INSTANCE}`;
+
+/** @type {{path: string, headers: Record<string, any>, body: any}[]} */
+const seen = [];
+/** The identity the stand-in reports: the extension's own, once it is loaded. */
+/** @type {Record<string, unknown>} */
+let identity = {};
+/** How many times the extension asked the stand-in for its status. */
+let statusAsked = 0;
+/** How long the stand-in waits before it answers a cancel, as a slow or busy endpoint would. */
+let cancelDelayMs = 0;
+const server = createServer((request, response) => {
+  if (request.method === "GET" && request.url === "/status") {
+    statusAsked += 1;
+    response.setHeader("content-type", "application/json");
+    // This package's endpoint, run as this extension's own (its state folder, package folder and core).
+    response.end(
+      JSON.stringify({ package: CONFIG.package, protocol: 2, version: "test", instance: INSTANCE, ...identity }),
+    );
+    return;
+  }
+  let text = "";
+  request.on("data", (chunk) => {
+    text += chunk;
+  });
+  request.on("end", () => {
+    const body = text ? JSON.parse(text) : null;
+    const rawPath = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+    if (!rawPath.startsWith(`${PREFIX}/`)) {
+      response.writeHead(409);
+      response.end(JSON.stringify({ ignored: true }));
+      return;
+    }
+    const path = rawPath.slice(PREFIX.length);
+    seen.push({ path, headers: request.headers, body });
+    if (path === "/v1/messages" && JSON.stringify(body.messages).includes("HTTP503")) {
+      response.writeHead(503, { "content-type": "application/json" });
+      response.end(JSON.stringify({ type: "error", error: { type: "api_error", message: "the endpoint is busy" } }));
+      return;
+    }
+    if (path !== "/v1/messages") {
+      response.setHeader("content-type", "application/json");
+      const delay = path === "/v1/conversation/cancel" ? cancelDelayMs : 0;
+      setTimeout(() => response.end(JSON.stringify({ instance: INSTANCE, holders: [], recorded: true })), delay);
+      return;
+    }
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    const send = (/** @type {string} */ name, /** @type {any} */ data) =>
+      response.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+    send("message_start", {
+      type: "message_start",
+      message: {
+        id: "m1",
+        type: "message",
+        role: "assistant",
+        model: body.model,
+        content: [],
+        usage: { input_tokens: 5, output_tokens: 0 },
+      },
+    });
+    const prompt = JSON.stringify(body.messages);
+    if (prompt.includes("HOLD")) return; // the stream stays open until the client goes away
+    if (prompt.includes("NOMODEL")) {
+      send("error", {
+        type: "error",
+        error: {
+          type: "api_error",
+          message:
+            "The CLI does not offer the model x; the provider reads the model list again. Choose a model in /model.",
+        },
+      });
+      response.end();
+      return;
+    }
+    if (prompt.includes("SSEERROR")) {
+      // As the endpoint writes it (Python's JSON spacing), with the cause first.
+      response.write(
+        `event: error\ndata: ${JSON.stringify({
+          type: "error",
+          error: { type: "api_error", message: "The CLI failed: overloaded." },
+        })
+          .replace(/":/g, '": ')
+          .replace(/,"/g, ', "')}\n\n`,
+      );
+      response.end();
+      return;
+    }
+    if (prompt.includes("RETRYING")) {
+      for (const attempt of [1, 2, 3]) {
+        send("message_delta", {
+          type: "message_delta",
+          delta: {},
+          usage: {},
+          [`${WIRE}_progress`]: { info: { attempt, max_retries: 10, retry_delay_ms: 5 } },
+        });
+      }
+    }
+    send("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+    send("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hi" } });
+    send("content_block_stop", { type: "content_block_stop", index: 0 });
+    send("message_delta", {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn" },
+      usage: { output_tokens: 1 },
+      [`${WIRE}_consumed`]: { input_tokens: 50, output_tokens: 7, requests: 3 },
+    });
+    send("message_stop", { type: "message_stop" });
+    response.end();
+  });
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(undefined)));
+const address = server.address();
+const port = typeof address === "object" && address ? address.port : 0;
+
+const home = tempDir("bridge-adapter-");
+process.env.PI_CODING_AGENT_DIR = join(home, "agent");
+process.env[`${CONFIG.envPrefix}_STATE_DIR`] = join(home, "state");
+process.env[`${CONFIG.envPrefix}_PORT`] = String(port);
+// A stand-in for the endpoint command: it logs its arguments and fails, so no real CLI is asked.
+const calls = join(home, "endpoint-calls.log");
+const fakePython = join(home, "endpoint-command");
+writeFileSync(fakePython, `#!/bin/sh\necho "$*" >> "${calls}"\nexit 1\n`);
+chmodSync(fakePython, 0o755);
+process.env[`${CONFIG.envPrefix}_PYTHON`] = fakePython;
+mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
+
+const ext = await import("../../extensions/index.ts");
+identity = ext.endpointIdentity();
+
+/** @type {any} */
+let provider = null;
+/** @type {Record<string, Function>} */
+const handlers = {};
+ext.default(
+  /** @type {any} */ ({
+    on: (/** @type {string} */ name, /** @type {Function} */ handler) => {
+      handlers[name] = handler;
+    },
+    registerProvider: (/** @type {string} */ _id, /** @type {any} */ config) => {
+      provider = config;
+    },
+    registerCommand: () => {},
+    events: { on: () => {}, emit: () => {} },
+  }),
+);
+/** @type {(string | undefined)[]} */
+const statuses = [];
+const ctx = {
+  sessionManager: { getSessionId: () => "conversation-1" },
+  model: { provider: "other" },
+  ui: { setStatus: (/** @type {string} */ _key, /** @type {string | undefined} */ text) => statuses.push(text) },
+};
+handlers.session_start({}, ctx);
+
+const model = {
+  id: "model-a",
+  provider: CONFIG.provider,
+  api: `${CONFIG.provider}-api`,
+  input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+};
+const context = (/** @type {string} */ text) => ({
+  systemPrompt: "",
+  messages: [{ role: "user", content: text, timestamp: Date.now() }],
+});
+
+/** @param {any} stream */
+async function drain(stream) {
+  const events = [];
+  for await (const event of stream) events.push(event);
+  return events;
+}
+
+const lastMessage = () => [...seen].reverse().find((r) => r.path === "/v1/messages");
+
+test("the provider shows the vendor's name, as Pi's own providers do", () => {
+  assert.equal(typeof CONFIG.providerName, "string");
+  assert.ok(CONFIG.providerName.length > 0);
+  assert.equal(provider.name, CONFIG.providerName);
+  assert.ok(provider.models.every((/** @type {any} */ m) => !/subscription/i.test(m.name)));
+});
+
+test("a request of a Pi session this instance saw start is bound to its conversation", async () => {
+  await drain(provider.streamSimple(model, context("bound"), { sessionId: "conversation-1" }));
+  const request = lastMessage();
+  assert.equal(request?.headers["x-pi-conversation"], "conversation-1");
+  assert.match(String(request?.headers["x-pi-generation"]), /^\d+$/);
+  assert.equal(request?.headers["x-pi-extension"], "1");
+  assert.match(String(request?.headers["x-pi-process"]), /^\d+:\d+$/);
+});
+
+test("a request with a session id this instance never saw start is a one-shot request", async () => {
+  await drain(provider.streamSimple(model, context("summary"), { sessionId: "a-fresh-summary-id" }));
+  const request = lastMessage();
+  assert.equal(request?.headers["x-pi-conversation"], undefined);
+  assert.equal(request?.headers["x-pi-generation"], undefined);
+  assert.equal(request?.headers["x-pi-extension"], "1");
+});
+
+test("an abort cancels the conversation at the generation the request carried", async () => {
+  const controller = new AbortController();
+  const stream = provider.streamSimple(model, context("HOLD"), {
+    sessionId: "conversation-1",
+    signal: controller.signal,
+  });
+  const finished = drain(stream);
+  const deadline = Date.now() + 5000;
+  while (!lastMessage()?.body?.messages?.some((/** @type {any} */ m) => JSON.stringify(m).includes("HOLD"))) {
+    if (Date.now() > deadline) assert.fail("the held request never arrived");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const generation = Number(lastMessage()?.headers["x-pi-generation"]);
+  controller.abort();
+  await finished;
+  while (!seen.some((r) => r.path === "/v1/conversation/cancel")) {
+    if (Date.now() > deadline) assert.fail("no cancel was sent");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const cancel = seen.find((r) => r.path === "/v1/conversation/cancel");
+  assert.deepEqual(cancel?.body, { conversation: "conversation-1", generation, reason: "abort" });
+});
+
+test("a compaction, a branch change or a model change never holds Pi while the cancel reaches a slow endpoint", async () => {
+  // Pi awaits what a handler returns. A handler that waited for the endpoint's answer kept Pi busy after a
+  // compaction, so the next turn did not start until the cancel came back.
+  await drain(provider.streamSimple(model, context("bound again"), { sessionId: "conversation-1" }));
+  cancelDelayMs = 2500;
+  try {
+    const events = /** @type {[string, any][]} */ ([
+      ["session_compact", {}],
+      ["session_tree", {}],
+      ["model_select", { previousModel: { provider: CONFIG.provider }, model: { provider: "other" } }],
+    ]);
+    for (const [name, event] of events) {
+      const before = seen.filter((r) => r.path === "/v1/conversation/cancel").length;
+      const started = Date.now();
+      await handlers[name](event, ctx);
+      const took = Date.now() - started;
+      assert.ok(took < 300, `${name} held Pi for ${took} ms`);
+      const deadline = Date.now() + 2000;
+      while (seen.filter((r) => r.path === "/v1/conversation/cancel").length === before) {
+        if (Date.now() > deadline) assert.fail(`${name} sent no cancel`);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    }
+  } finally {
+    cancelDelayMs = 0;
+  }
+});
+
+test("with this provider's model selected, the endpoint is started before the first prompt", async () => {
+  // The first prompt then finds the endpoint running instead of waiting for it to start.
+  for (const [name, event, context] of /** @type {[string, any, any][]} */ ([
+    ["session_start", {}, { ...ctx, model: { provider: CONFIG.provider, id: "model-a" } }],
+    ["model_select", { model: { provider: CONFIG.provider, id: "model-a" } }, ctx],
+  ])) {
+    const before = statusAsked;
+    handlers[name](event, context);
+    const deadline = Date.now() + 2000;
+    while (statusAsked === before) {
+      if (Date.now() > deadline) assert.fail(`${name} did not start the endpoint`);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+});
+
+test("leaving a model a router chose from this provider ends the conversation's session", async () => {
+  // A router's virtual model, routed to this provider by its answer, then another provider's model selected: the
+  // previous model's provider is the router's, and the model in use was this provider's.
+  await drain(provider.streamSimple(model, context("routed"), { sessionId: "conversation-1" }));
+  const router = { provider: "example-router", id: "coder-auto", api: "pi-virtual" };
+  const routed = { ...ctx, model: router };
+  const other = { provider: "other", id: "other-model" };
+  await handlers.model_select({ model: router, previousModel: ctx.model }, routed);
+  await handlers.message_end(
+    { message: { role: "assistant", api: model.api, provider: CONFIG.provider, model: model.id, content: [] } },
+    routed,
+  );
+  const cancels = () => seen.filter((r) => r.path === "/v1/conversation/cancel").length;
+  await new Promise((r) => setTimeout(r, 200));
+  const before = cancels();
+  await handlers.model_select({ model: other, previousModel: router }, { ...ctx, model: other });
+  const deadline = Date.now() + 2000;
+  while (cancels() === before) {
+    if (Date.now() > deadline) assert.fail("leaving the routed model sent no cancel");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const cancel = [...seen].reverse().find((r) => r.path === "/v1/conversation/cancel");
+  assert.equal(cancel?.body?.reason, "model change");
+});
+
+test("the docs trim empties Pi's documentation section when no section is overridden yet", () => {
+  // Pi hands before_agent_start the prompt options it normalized: `sections` holds only overrides, so it is empty
+  // until a handler sets one. The trim must not wait for a docs override that never comes.
+  const mine = { ...ctx, model: { provider: CONFIG.provider, id: "model-a" } };
+  const options = { selectedTools: ["read"], sections: {}, appendSystemPrompt: "" };
+  handlers.before_agent_start({ systemPromptOptions: options }, mine);
+  assert.equal(/** @type {any} */ (options.sections).docs, "\n");
+  const custom = { customPrompt: "a prompt of the user's own", sections: {} };
+  handlers.before_agent_start({ systemPromptOptions: custom }, mine);
+  assert.deepEqual(custom.sections, {}, "a custom prompt is left as it is");
+  const other = { selectedTools: ["read"], sections: {} };
+  handlers.before_agent_start({ systemPromptOptions: other }, ctx);
+  assert.deepEqual(other.sections, {}, "another provider's prompt is left as it is");
+});
+
+test("the total consumed reaches Pi as a diagnostic on the finished message", async () => {
+  const events = await drain(provider.streamSimple(model, context("count"), { sessionId: "conversation-1" }));
+  const done = events.find((e) => e.type === "done");
+  const diagnostic = done?.message?.diagnostics?.find(
+    (/** @type {any} */ d) => d.type === `${CONFIG.package}-consumed`,
+  );
+  assert.deepEqual(diagnostic?.details, { input_tokens: 50, output_tokens: 7, requests: 3 });
+});
+
+test("a CLI error reaches Pi as its own readable line, not as JSON", async () => {
+  for (const [prompt, expected] of [
+    ["SSEERROR", "The CLI failed: overloaded."],
+    ["HTTP503", "the endpoint is busy (HTTP 503)"],
+  ]) {
+    const events = await drain(provider.streamSimple(model, context(prompt), { sessionId: "conversation-1" }));
+    const failure = events.find((e) => e.type === "error");
+    assert.equal(failure?.error?.errorMessage, expected);
+  }
+});
+
+test("while the CLI retries, the status line says so, and the line is restored after the turn", async () => {
+  statuses.length = 0;
+  const events = await drain(provider.streamSimple(model, context("RETRYING"), { sessionId: "conversation-1" }));
+  assert.ok(events.some((e) => e.type === "done"));
+  assert.ok(statuses.includes(`${CONFIG.providerName}: retrying 3/10`), JSON.stringify(statuses));
+  assert.ok(!statuses.some((text) => String(text).includes(CONFIG.provider)), JSON.stringify(statuses));
+  assert.ok(!String(statuses[statuses.length - 1]).includes("retrying"), JSON.stringify(statuses));
+});
+
+test("an error that says the CLI does not offer the model has the model list read again, once", async () => {
+  const refreshes = () =>
+    existsSync(calls)
+      ? readFileSync(calls, "utf8")
+          .split("\n")
+          .filter((l) => l.endsWith("models --refresh")).length
+      : 0;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const before = refreshes();
+  const events = await drain(provider.streamSimple(model, context("NOMODEL"), { sessionId: "conversation-1" }));
+  assert.ok(events.some((e) => e.type === "error"));
+  const end = Date.now() + 5000;
+  while (refreshes() === before && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(refreshes(), before + 1);
+});
+
+test.after(() => server.close());

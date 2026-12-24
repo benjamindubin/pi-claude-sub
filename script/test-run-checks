@@ -1,0 +1,12 @@
+#!/bin/sh
+# The run's own checks, after every test job: no credential-free test ran a real program through the guard folder
+# script/test puts first on PATH, and the tests left nothing in the shared socket folder.
+set -u
+status=0
+if [ -s "${BRIDGE_TEST_GUARD:?script/test sets BRIDGE_TEST_GUARD}/calls" ]; then
+  echo "test: a credential-free test ran a real program through PATH:" >&2
+  cut -c1-200 "$BRIDGE_TEST_GUARD/calls" >&2
+  status=1
+fi
+script/check-leftovers "${BRIDGE_TEST_SOCKET_ROOT:?script/test sets BRIDGE_TEST_SOCKET_ROOT}" || status=1
+exit "$status"

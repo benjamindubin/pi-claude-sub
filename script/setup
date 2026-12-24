@@ -1,0 +1,12 @@
+#!/bin/sh
+# Install this package for Pi. Run script/setup --help for the commands.
+set -e
+# Setup runs in the folder it was started in, so a relative path in an environment variable (the state folder, the
+# agent folder, the Python) means the same folder to setup as to a Pi started there. Only npm runs in the package.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+command -v node >/dev/null 2>&1 || {
+  echo "stop: Node 22.19 or later is needed: https://nodejs.org" >&2
+  exit 1
+}
+# Setup checks Node and reads its arguments before it runs npm or touches the endpoint.
+exec node "$root/script/setup.mjs" "$@"

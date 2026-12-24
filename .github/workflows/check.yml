@@ -1,0 +1,112 @@
+# Runs every check on fresh machines. The linux job runs the static checks and the credential-free tests on every
+# push. The macos job runs the credential-free tests on macOS with the system python3, on a push to main and when
+# started by hand. It runs them on Node 22 and on Node 24.15.0, whose fetch can crash on macOS when a connection is
+# reset (tests/core/local-request.test.mjs). Both also run the installed tests with real Pi and Claude Code. They need no sign-in: the
+# test runner gives each job an empty HOME of its own, so a test that needs one is reported as skipped. A newer run of the same branch cancels an older one. The final job,
+# named check, is the one branch protection requires; it passes when linux passed and macos passed or was skipped.
+# Every action is pinned to a commit, every downloaded tool to a checksum, and every pip package to a version.
+name: check
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CHECK_REQUIRE_ALL: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install the system checkers
+        run: |
+          set -eu
+          mkdir -p "$HOME/bin"
+          cd "$RUNNER_TEMP"
+          fetch() { curl -fsSL -o "$2" "$1"; echo "$3  $2" | sha256sum --check --strict; }
+          fetch https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            gitleaks.tar.gz 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          tar -xzf gitleaks.tar.gz gitleaks && mv gitleaks "$HOME/bin/"
+          fetch https://github.com/google/osv-scanner/releases/download/v2.7.0/osv-scanner_linux_amd64 \
+            osv-scanner 160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b
+          chmod +x osv-scanner && mv osv-scanner "$HOME/bin/"
+          fetch https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz \
+            shellcheck.tar.xz 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+          tar -xJf shellcheck.tar.xz && mv shellcheck-v0.11.0/shellcheck "$HOME/bin/"
+          fetch https://github.com/mvdan/sh/releases/download/v3.14.1/shfmt_v3.14.1_linux_amd64 \
+            shfmt 76e77641faa025814b77f153b29796b8e6fa2fca03e0c76a691608b86c7ea7bf
+          chmod +x shfmt && mv shfmt "$HOME/bin/"
+          python -m pip install --quiet uv==0.13.7 semgrep==1.184.0
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Install Pi and Claude Code
+        run: npm install --global --no-audit --no-fund @earendil-works/pi-coding-agent@1.5.0 @anthropic-ai/claude-code@2.1.319
+
+      - name: Check and test
+        run: script/test --installed
+
+  macos:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22", "24.15.0"]
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Use the system python3
+        run: |
+          mkdir -p "$RUNNER_TEMP/system-python"
+          ln -s /usr/bin/python3 "$RUNNER_TEMP/system-python/python3"
+          echo "$RUNNER_TEMP/system-python" >> "$GITHUB_PATH"
+
+      - name: Install Pi and Claude Code
+        run: npm install --global --no-audit --no-fund @earendil-works/pi-coding-agent@1.5.0 @anthropic-ai/claude-code@2.1.319
+
+      - name: Test
+        run: |
+          python3 --version
+          script/test --tests-only --installed
+
+  check:
+    # GitHub counts a skipped required check as passed, so this job always runs. It fails unless linux passed and
+    # macos passed or was skipped (it runs only on a push to main or by hand).
+    if: always()
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require linux to pass, and macos to pass when it ran
+        env:
+          LINUX: ${{ needs.linux.result }}
+          MACOS: ${{ needs.macos.result }}
+        run: |
+          echo "linux: $LINUX, macos: $MACOS"
+          [ "$LINUX" = success ] && { [ "$MACOS" = success ] || [ "$MACOS" = skipped ]; }

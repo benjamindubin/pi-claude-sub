@@ -1,0 +1,20 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+  "files": { "includes": ["extensions/**", "endpoint/**", "script/**", "tests/**", "!**/*.json", "!**/*.py"] },
+  "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineWidth": 120 },
+  "javascript": { "formatter": { "quoteStyle": "double" } },
+  "linter": { "enabled": true, "rules": { "preset": "recommended" } },
+  "overrides": [
+    {
+      // script/node-check.cjs runs on Node 6, which rejects a trailing comma in a call or a parameter list.
+      "includes": ["script/node-check.cjs"],
+      "javascript": { "formatter": { "trailingCommas": "none" } }
+    },
+    {
+      // Pi's request, session and event objects are untyped, so the extension reads them as any.
+      "includes": ["extensions/**/*.ts"],
+      "linter": { "rules": { "suspicious": { "noExplicitAny": "off" } } }
+    }
+  ]
+}

@@ -1,0 +1,154 @@
+{
+  "schema": "badaios.repo.v1",
+  "name": "pi-claude-sub",
+  "description": "Lets Pi use a Claude subscription through Claude Code.",
+  "version": "1.0.0",
+  "visibility": "public",
+  "license": "MIT",
+  "badaios_settings": "none",
+  "needs": [
+    {
+      "name": "@earendil-works/pi-coding-agent",
+      "min": "1.5.0",
+      "origin": "third-party",
+      "use": "the Pi platform that loads the extension and runs every tool"
+    },
+    {
+      "name": "@earendil-works/pi-ai",
+      "min": "1.5.0",
+      "origin": "third-party",
+      "use": "Pi's model library, which ships with Pi: the Anthropic Messages client and the price catalog"
+    },
+    {
+      "name": "claude",
+      "min": "2.1.319",
+      "origin": "third-party",
+      "use": "Claude Code, signed in with a Claude subscription; the bridge drives it as the model"
+    },
+    {
+      "name": "@anthropic-ai/claude-agent-sdk",
+      "min": "0.3.319",
+      "origin": "third-party",
+      "use": "drives Claude Code with streaming input; installed without its optional bundled Claude Code"
+    },
+    {
+      "name": "node",
+      "min": "22.19",
+      "origin": "third-party",
+      "use": "runs script/setup and the Claude Agent SDK worker"
+    },
+    {
+      "name": "python3",
+      "min": "3.9",
+      "origin": "third-party",
+      "use": "runs the local endpoint, standard library only; macOS's own python3 is enough"
+    },
+    {
+      "name": "git",
+      "min": "any",
+      "origin": "third-party",
+      "use": "clones the repository and runs its tests; an install from npm does not need it"
+    },
+    {
+      "name": "typescript",
+      "min": "7.0.2",
+      "origin": "third-party",
+      "use": "tests only: strict type check (script/check)"
+    },
+    {
+      "name": "@biomejs/biome",
+      "min": "2.6.3",
+      "origin": "third-party",
+      "use": "tests only: format and lint (script/check)"
+    },
+    {
+      "name": "@types/node",
+      "min": "22.20.5",
+      "origin": "third-party",
+      "use": "tests only: Node's types for the type check"
+    },
+    {
+      "name": "uv",
+      "min": "0.13.7",
+      "origin": "third-party",
+      "use": "tests only: runs the pinned Ruff, mypy and Bandit (script/check); skipped with a note when missing"
+    },
+    {
+      "name": "shellcheck",
+      "min": "0.11.0",
+      "origin": "third-party",
+      "use": "tests only: checks the shell scripts; skipped with a note when missing"
+    },
+    {
+      "name": "shfmt",
+      "min": "3.14.1",
+      "origin": "third-party",
+      "use": "tests only: checks the shell scripts' format; skipped with a note when missing"
+    },
+    {
+      "name": "gitleaks",
+      "min": "8.30.1",
+      "origin": "third-party",
+      "use": "tests only: scans for secrets; skipped with a note when missing"
+    },
+    {
+      "name": "semgrep",
+      "min": "1.184.0",
+      "origin": "third-party",
+      "use": "tests only: code security scan; skipped with a note when missing"
+    },
+    {
+      "name": "osv-scanner",
+      "min": "2.7.0",
+      "origin": "third-party",
+      "use": "tests only: known vulnerabilities in dependencies; skipped with a note when missing"
+    },
+    {
+      "name": "curl",
+      "min": "7.0",
+      "origin": "third-party",
+      "use": "tests only: checks that Semgrep's rule packs can be downloaded"
+    },
+    {
+      "name": "publint",
+      "min": "0.3.25",
+      "origin": "third-party",
+      "use": "tests only: checks package.json and the packed files for npm (script/check-package.mjs)"
+    },
+    {
+      "name": "gh",
+      "min": "2.0",
+      "origin": "third-party",
+      "use": "release only: confirms the repository is public (script/check-package.mjs --release)"
+    }
+  ],
+  "commands": [],
+  "pi_tools": [],
+  "slash_commands": [],
+  "preferences": [
+    {
+      "key": "docsTrim",
+      "question": "Leave Pi's generated documentation section out of the system prompt for these models?",
+      "default": true
+    },
+    {
+      "key": "followNewestRelease",
+      "question": "Start new sessions on the newest release of the same model line?",
+      "default": true
+    }
+  ],
+  "secrets": [],
+  "owner_steps": [
+    {
+      "step": "Sign in to Claude Code with a Claude subscription plan (run claude, then /login).",
+      "verify": "script/setup --check reads the plan's usage through Claude Code's own sign-in, with no model request"
+    }
+  ],
+  "hooks": [],
+  "jobs": [
+    {
+      "name": "pi-claude-sub.endpoint",
+      "does": "Keep the endpoint running when no Pi window is open. Optional, off by default and macOS only: a launchd job in the person's account that script/setup --service installs or updates. script/setup --revert-service and script/setup --uninstall remove it."
+    }
+  ]
+}

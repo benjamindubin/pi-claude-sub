@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Write the Python test targets in script/test-plan.json from the tests unittest's discovery finds.
+
+    script/test-plan-write           rewrite the plan's Python test entries
+    script/test-plan-write --check   exit 1, naming this command, when the plan differs from what it would write
+
+Each test class is one job, so a large module's tests run side by side. The classes in SPLIT_CLASSES are one job
+for each test, so no one class holds up the run. Classes in HOST_ONLY_CLASSES bind local TCP ports or signal
+separate process groups, so they live in unit-py-host instead of the sandbox-eligible unit-py entry. Each entry
+expects the number of tests it lists, so the pool fails a run that loses one. tests/unit/test_test_plan.py runs the
+check, so a test added without rewriting the plan fails the suite.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+PLAN = ROOT / "script" / "test-plan.json"
+# The classes whose tests together take longer than 45 seconds on an 8-core lease. Each of their tests is a job of
+# its own; every other class is one job, since each job costs a process start.
+SPLIT_CLASSES = {
+    "tests.core.test_endpoint.DrainTest",
+    "tests.core.test_service_table.ServiceTableTest",
+    "tests.core.test_setup.HandOverTest",
+    "tests.core.test_setup.SetupRestartTest",
+}
+# Unit test classes that bind local TCP ports or signal separate process groups and cannot run in an offline sandbox.
+HOST_ONLY_CLASSES = {
+    "tests.unit.test_bench.BridgeCatalogTest",
+    "tests.unit.test_claude_connector.NativeGroupTest",
+    "tests.unit.test_claude_connector.SetupSignInKeychainTest",
+    "tests.unit.test_claude_session.ClaudeSessionTest",
+}
+ENTRIES = {
+    "core-py": "tests/core",
+    "unit-py": "tests/unit",
+    "unit-py-host": "tests/unit",
+    "installed-py": "tests/installed",
+}
+
+
+def tests_in(suite: unittest.TestSuite) -> Iterator[unittest.TestCase]:
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from tests_in(item)
+        else:
+            yield item
+
+
+def targets(
+    folder: str,
+    *,
+    include: set[str] | None = None,
+    exclude: set[str] | None = None,
+) -> tuple[list[str], int]:
+    """The unittest targets for every test discovery finds in `folder`, in a stable order, and their test count."""
+    loader = unittest.TestLoader()
+    suite = loader.discover(str(ROOT / folder), top_level_dir=str(ROOT))
+    if loader.errors:
+        raise SystemExit(f"script/test-plan-write: discovery failed in {folder}:\n{loader.errors[0]}")
+    by_class: dict[str, list[str]] = {}
+    for test in tests_in(suite):
+        if type(test).__name__ in {"_FailedTest", "ModuleImportFailure", "_ErrorHolder"}:
+            raise SystemExit(f"script/test-plan-write: {test.id()} could not be loaded")
+        name = f"{type(test).__module__}.{type(test).__qualname__}"
+        ids = by_class.setdefault(name, [])
+        # A class imported into a second test module is discovered there too, but its tests run once.
+        if test.id() not in ids:
+            ids.append(test.id())
+    if include is not None:
+        by_class = {name: ids for name, ids in by_class.items() if name in include}
+    if exclude is not None:
+        by_class = {name: ids for name, ids in by_class.items() if name not in exclude}
+    found: list[str] = []
+    for name in sorted(by_class):
+        ids = by_class[name]
+        found.extend(sorted(ids) if name in SPLIT_CLASSES else [name])
+    return found, sum(len(ids) for ids in by_class.values())
+
+
+def written(plan: dict[str, Any]) -> dict[str, Any]:
+    """The plan with its Python entries' targets and expected test counts written from discovery."""
+    sys.path.insert(0, str(ROOT))
+    sys.dont_write_bytecode = True
+    has_host_entry = any(job.get("name") == "unit-py-host" for job in plan["jobs"])
+    updated_jobs: list[dict[str, Any]] = []
+    for job in plan["jobs"]:
+        name = job["name"]
+        folder = ENTRIES.get(name)
+        if folder is None:
+            updated_jobs.append(job)
+            continue
+        if name == "unit-py":
+            job["unittest"], job["expect"] = targets(folder, exclude=HOST_ONLY_CLASSES)
+            updated_jobs.append(job)
+            if not has_host_entry:
+                host_targets, host_expect = targets(folder, include=HOST_ONLY_CLASSES)
+                if host_targets:
+                    updated_jobs.append(
+                        {
+                            "name": "unit-py-host",
+                            "unittest": host_targets,
+                            "python": list(job["python"]),
+                            "expect": host_expect,
+                        }
+                    )
+        elif name == "unit-py-host":
+            host_targets, host_expect = targets(folder, include=HOST_ONLY_CLASSES)
+            if host_targets:
+                job["unittest"], job["expect"] = host_targets, host_expect
+                updated_jobs.append(job)
+        else:
+            job["unittest"], job["expect"] = targets(folder)
+            updated_jobs.append(job)
+    plan["jobs"] = updated_jobs
+    return plan
+
+
+def main(args: list[str]) -> int:
+    if args not in ([], ["--check"]):
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    current = PLAN.read_text(encoding="utf-8")
+    text = json.dumps(written(json.loads(current)), indent=2) + "\n"
+    if args == ["--check"]:
+        if text != current:
+            print("script/test-plan.json does not list the tests discovery finds. Run script/test-plan-write.")
+            return 1
+        return 0
+    PLAN.write_text(text, encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

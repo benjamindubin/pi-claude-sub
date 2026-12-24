@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Print the shared core's SHA-256 digest, or record it in bridge.json with --write.
+
+The core is every file under the paths in CORE_PATHS. It is byte-identical in every bridge package, so all
+record the same digest. The digest covers each file's path and contents, so a renamed, added or removed core
+file changes it too.
+
+    script/core-digest            print the digest of the files on disk
+    script/core-digest --check    exit 1 when bridge.json records a different digest
+    script/core-digest --write    record the digest in bridge.json
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG = ROOT / "bridge.json"
+CORE_PATHS = (
+    "endpoint/core",
+    "extensions",
+    "tests/core",
+    "script/core-digest",
+    "script/node-check.cjs",
+    "script/setup",
+    "script/setup.mjs",
+)
+SKIPPED_PARTS = {"__pycache__", ".mypy_cache", ".ruff_cache"}
+
+
+def core_files(root: Path = ROOT) -> list[str]:
+    """Return the core's files as sorted paths relative to root."""
+    found: list[str] = []
+    for entry in CORE_PATHS:
+        path = root / entry
+        candidates = [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file())
+        for candidate in candidates:
+            relative = candidate.relative_to(root)
+            if SKIPPED_PARTS.isdisjoint(relative.parts) and candidate.suffix != ".pyc":
+                found.append(relative.as_posix())
+    return sorted(found)
+
+
+def digest(root: Path = ROOT) -> str:
+    """Return the SHA-256 over one '<file sha256>  <path>' line per core file."""
+    lines = []
+    for relative in core_files(root):
+        file_hash = hashlib.sha256((root / relative).read_bytes()).hexdigest()
+        lines.append(f"{file_hash}  {relative}\n")
+    return hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
+def recorded(config: Path = CONFIG) -> str:
+    """Return the digest bridge.json records."""
+    value = json.loads(config.read_text(encoding="utf-8"))["core"]["sha256"]
+    if not isinstance(value, str):
+        raise TypeError("bridge.json core.sha256 is not a string")
+    return value
+
+
+def main(argv: list[str]) -> int:
+    current = digest()
+    if argv == ["--check"]:
+        if recorded() != current:
+            print(f"core-digest: bridge.json records {recorded()}, the files give {current}", file=sys.stderr)
+            return 1
+        return 0
+    if argv == ["--write"]:
+        data = json.loads(CONFIG.read_text(encoding="utf-8"))
+        data["core"]["sha256"] = current
+        # Write a new file beside it, then rename it over the old one, so an interrupted write never leaves a
+        # partial bridge.json.
+        temporary = CONFIG.with_name(f".{CONFIG.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(temporary, CONFIG)
+        print(current)
+        return 0
+    if argv:
+        print(__doc__, file=sys.stderr)
+        return 2
+    print(current)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

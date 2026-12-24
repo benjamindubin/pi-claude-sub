@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs a command without the guard folder script/test puts first on PATH and without the Keychain stand-in, so it
+# reaches the claude CLI and the security tool installed here. The static checks and the installed tests run so.
+set -eu
+if [ -n "${BRIDGE_TEST_GUARD:-}" ]; then
+  PATH=$(printf '%s' "$PATH" | awk -v RS=: -v guard="$BRIDGE_TEST_GUARD" '$0 != guard { printf "%s%s", sep, $0; sep = ":" }')
+  export PATH
+fi
+unset PI_CLAUDE_SUB_SECURITY
+exec "$@"

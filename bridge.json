@@ -1,0 +1,23 @@
+{
+  "package": "pi-claude-sub",
+  "provider": "claude-sub",
+  "cli": "claude",
+  "port": 18766,
+  "stateDir": "pi-claude-sub",
+  "cacheDir": "pi-claude-sub",
+  "envPrefix": "PI_CLAUDE_SUB",
+  "mcpServer": "pi-claude-sub-tools",
+  "schemaPrefix": "pi-claude-sub",
+  "piPatchSymbol": "pi-claude-sub.startup-registry",
+  "label": "Claude",
+  "providerName": "Anthropic",
+  "priceCatalogs": [
+    "anthropic"
+  ],
+  "catalogLimits": true,
+  "contextNotice": false,
+  "core": {
+    "version": "0.3.193",
+    "sha256": "f20f5e7219815090204a8a08327be1928aff849e961731991b45873a7387deeb"
+  }
+}
