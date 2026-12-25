@@ -1,0 +1,74 @@
+# Publishes the package to npm when a v* tag is pushed, by Trusted Publishing with no stored npm token.
+# verify runs first without id-token: write to confirm the commit is on main, the tag matches package.json,
+# the check workflow passed on that commit, and script/check-package.mjs --release passes.
+# publish requires verify and pauses on GitHub's release environment until a required reviewer approves.
+name: publish
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - name: Verify the tag names a checked commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          version="$(node -p 'require("./package.json").version')"
+          [ "$GITHUB_REF_NAME" = "v$version" ]
+          # The tag push starts the check workflow again for this commit, so a run may still be going. The push to
+          # main ran it first; one finished check run that passed is enough, because both runs test the same commit.
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=check" \
+            --jq '[.check_runs[] | select(.status == "completed" and .conclusion == "success")] | length')"
+          [ "$passed" -gt 0 ]
+
+      - run: npm ci --ignore-scripts
+      - run: node script/check-package.mjs --release
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  publish:
+    needs: verify
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - run: npm install --global npm@11.21.1
+      - name: Confirm the tag matches package.json version
+        run: |
+          set -eu
+          version="$(node -p 'require("./package.json").version')"
+          [ "$GITHUB_REF_NAME" = "v$version" ]
+      - run: npm publish --access public
