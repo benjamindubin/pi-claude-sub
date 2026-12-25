@@ -48,6 +48,7 @@
   "loginEndedSignIn": "Claude Code login ended ({reason}). Sign in again with: claude auth login --claudeai.",
   "loginEndedExpiredSignIn": "Claude Code login ended ({reason}) (expired {date}). Sign in again with: claude auth login --claudeai.",
   "setupAllowPaidCreditsInvalid": "\"allowPaidCredits\" must be true or false in {path}. Until it is, requests stop before paid credits.",
+  "tooManyOpenFiles": "The conversation could not start, because {package}'s endpoint has no more files it may open. Close Pi sessions you no longer need, then send your message again.",
   "paidCreditsStopped": "Your plan's {limit} is used up (quota exceeded). This request was stopped before it could spend paid credits. {reset} To continue on paid credits, set \"allowPaidCredits\" to true in {path}, then send your message again.",
   "paidCreditsUsed": "Your plan's {limit} ran out during this answer (quota exceeded). The answer was stopped, but one request may have been charged to paid credits. {reset} To continue on paid credits, set \"allowPaidCredits\" to true in {path}, then send your message again.",
   "paidCreditsReset": "The limit resets {time}.",

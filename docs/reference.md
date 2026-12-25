@@ -182,7 +182,9 @@ When that compatible endpoint exits within the 10 seconds setup waits, and Pi wi
 
 When the old endpoint is still finishing open turns after those 10 seconds, and runs from the package folder setup updates on the state folder setup uses, setup asks it once more to exit, marked as an update. When Pi windows held it, setup says that it starts the new version when its turns end. When its last open turn ends and windows still hold it, the old endpoint writes them to `holders.json`, runs `script/setup --start-endpoint` and exits. What the start prints, including why it failed, goes to `endpoint.log` in the state folder.
 
-Each endpoint creates a random instance id at startup and reports it on `/status`. Pi and setup put that id in the path of each drain, hold, conversation-control and Pi model request. An endpoint rejects a request naming another instance before acting. Direct Anthropic-format clients can still send unmarked requests to `/v1/messages`.
+Each endpoint creates a random instance id at startup and reports it on `/status`. Pi and setup put that id in the path of each drain, hold, conversation-control and Pi model request. An endpoint rejects a request naming another instance before acting. Direct Anthropic-format clients can still send unmarked requests to `/v1/messages`. The endpoint cannot tell when such a client is done, so it closes their conversations after 30 minutes without a request.
+
+Each open conversation holds a few files. At its start, the endpoint lets itself open as many as the system allows, and its log names that number.
 
 Setup reads the endpoint again before a marked drain. After the old instance confirms its drain, setup can finish if the replacement already runs the intended code and options. It sends the replacement no drain or mark. If another endpoint takes over or the old instance does not confirm its drain, setup stops. During uninstall it keeps the state folder, though earlier uninstall steps may have completed.
 

@@ -96,7 +96,13 @@ class Endpoint:
         state: str | Path = "state",
         sessions: str = "s",
         socket_root: Path | None = None,
+        open_files: int | None = None,
+        most_files: int | None = None,
     ) -> None:
+        # How many files the endpoint may open when it starts, as the system or launchd hands it on, and the most that
+        # it may allow itself.
+        self.open_files = open_files
+        self.most_files = most_files
         # The folder is removed only after the endpoint has exited (stop), also when it fails to start.
         self.folders = contextlib.ExitStack()
         self.root = self.folders.enter_context(scratch_folder("bc-"))
@@ -146,6 +152,11 @@ class Endpoint:
         ]
         if service:
             argv.append("--service")
+        if self.open_files is not None:
+            limits = f"ulimit -S -n {self.open_files}"
+            if self.most_files is not None:
+                limits += f" && ulimit -H -n {self.most_files}"
+            argv = ["/bin/sh", "-c", f'{limits} && exec "$@"', "sh", *argv]
         environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
         with (self.root / "endpoint.log").open("wb") as log:
             self.proc = subprocess.Popen(argv, env=environment, stderr=log)

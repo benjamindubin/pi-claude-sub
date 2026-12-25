@@ -49,6 +49,7 @@
         "tests.core.test_endpoint.NativeStderrTest",
         "tests.core.test_endpoint.NoOverageTest",
         "tests.core.test_endpoint.OneShotTest",
+        "tests.core.test_endpoint.OpenFilesTest",
         "tests.core.test_endpoint.OwnerWatchTest",
         "tests.core.test_endpoint.PaidCreditsTest",
         "tests.core.test_endpoint.PortInUseTest",
@@ -233,7 +234,7 @@
         "python3",
         "-B"
       ],
-      "expect": 524
+      "expect": 529
     },
     {
       "name": "unit-py",
