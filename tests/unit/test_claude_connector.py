@@ -1554,6 +1554,40 @@ class PaidUseTest(unittest.TestCase):
                 (spent or {}).get("limit"), "weekly limit", "the 5-hour limit is free again, the week is not"
             )
 
+    def test_a_used_up_limit_stops_requests_while_the_account_cannot_be_read(self) -> None:
+        account = self.home / ".claude.json"
+        account.unlink()
+        self.report("claude-opus-5-5")
+        self.assertEqual(self.stopped(), list(self.MODELS), "saved without an account")
+        self.sign_in(self.MEMBER)
+        self.assertEqual(self.stopped(), list(self.MODELS), "it may be this account's")
+        self.read_usage(weekly=40)
+        self.assertEqual(self.stopped(), [], "a reading with allowance left ends it")
+        self.report("claude-opus-5-5")
+        account.write_text("{")
+        self.assertEqual(self.stopped(), list(self.MODELS), "saved for an account, which cannot be read now")
+
+    def test_a_reading_ends_the_stop_while_the_account_cannot_be_read(self) -> None:
+        self.report("claude-opus-5-5")
+        (self.home / ".claude.json").unlink()
+        self.assertEqual(self.stopped(), list(self.MODELS))
+        self.read_usage(weekly=40)
+        self.assertEqual(self.stopped(), [], "the reading is of the account that answers now")
+
+    def test_a_limit_saved_without_an_account_does_not_stay_with_the_next_one(self) -> None:
+        (self.home / ".claude.json").unlink()
+        self.report("claude-opus-5-5")
+        self.sign_in(self.OTHER)
+        self.read_usage(weekly=40)
+        self.assertEqual(self.stopped(), [])
+
+    def test_a_limit_without_an_account_or_a_reset_time_holds_an_hour(self) -> None:
+        (self.home / ".claude.json").unlink()
+        self.report("claude-opus-5-5", resetsAt=None)
+        self.assertEqual(self.stopped(), list(self.MODELS))
+        with mock.patch.object(time, "time", return_value=time.time() + 3601):
+            self.assertEqual(self.stopped(), [])
+
     def test_a_used_up_bucket_stops_its_family_before_the_model_list_is_known(self) -> None:
         self.read_usage(weekly=40, fable=100, models=("fable", "opus", "sonnet", "haiku"))
         self.assertIsNotNone(self.connector.paid_use("fable"))
