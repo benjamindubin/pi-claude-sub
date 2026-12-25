@@ -98,10 +98,16 @@ export const STATE_DIR = stateFolder();
 export function endpointEnvironment(
   environment: Record<string, string | undefined> = process.env,
 ): Record<string, string | undefined> {
+  // The endpoint needs only its own modules and Python's. Python's variables, such as PYTHONPATH, can load others, also
+  // from the opened folder.
+  const kept = Object.entries(environment).filter(([name]) => !name.startsWith("PYTHON"));
   const decided: Record<string, string | undefined> = {
-    ...environment,
+    ...Object.fromEntries(kept),
     PYTHONDONTWRITEBYTECODE: "1",
     [`${ENV}_STATE_DIR`]: stateFolder(environment),
+    // The endpoint starts in the folder that Pi is opened in, and hands this on to every program it starts, also to
+    // setup after an update. An empty PATH would name that folder again.
+    PATH: absoluteFolders(environment.PATH).join(delimiter) || "/usr/bin:/bin",
   };
   for (const name of ["CATALOG_DIR", ...(CONFIG.endpointPathSettings ?? [])]) {
     const key = `${ENV}_${name}`;
@@ -200,11 +206,15 @@ const LOCK_WRITE_MS = 2_000;
 const CANCEL_TIMEOUT_MS = 3000;
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** The program an absolute entry of PATH holds. A relative or an empty entry names the folder that Pi is opened in, and
- * that folder must not choose a program. */
+/** The absolute entries of a PATH. A relative or an empty entry names the folder that Pi is opened in, and that folder
+ * must not choose a program. */
+function absoluteFolders(path = ""): string[] {
+  return path.split(delimiter).filter(isAbsolute);
+}
+
+/** The program an absolute entry of PATH holds. */
 export function programOnPath(name: string): string | undefined {
-  const files = (process.env.PATH ?? "").split(delimiter).filter(isAbsolute);
-  return files
+  return absoluteFolders(process.env.PATH)
     .map((folder) => join(folder, name))
     .find((file) => {
       try {
@@ -238,9 +248,12 @@ export function shellQuote(text: string): string {
   return `'${text.replace(/'/g, "'\\''")}'`;
 }
 
+/** This package's setup by its full path, so a command that a message names runs from any folder. */
+const SETUP = shellQuote(join(ROOT, "script", "setup"));
+
 /** The command that starts the endpoint outside a Pi that may not own it, as an error message names it, with the
  * package folder quoted so it runs as printed from any folder. */
-export const START_COMMAND = `${shellQuote(join(ROOT, "script", "setup"))} --start-endpoint`;
+export const START_COMMAND = `${SETUP} --start-endpoint`;
 
 /** Why a Pi may not own the endpoint: a delegated run, or a state folder it cannot write (with the system's code). */
 export type NotOwner = { delegated: true } | { delegated: false; code: string };
@@ -635,7 +648,10 @@ export function processRunning(pid: number, start: number): boolean {
     return Number.isNaN(observed) || Math.abs(observed - start) <= 3;
   }
   if (!listed.error) return false;
-  const inspected = spawnSync(systemPython, ["-B", PROCESS_TABLE, "info", String(pid)], { encoding: "utf8" });
+  const inspected = spawnSync(systemPython, ["-B", PROCESS_TABLE, "info", String(pid)], {
+    encoding: "utf8",
+    env: endpointEnvironment(),
+  });
   if (inspected.error || inspected.status !== 0) return true;
   const fields = String(inspected.stdout ?? "")
     .trim()
@@ -1071,7 +1087,7 @@ async function serviceHere(deadline: number): Promise<{ unchecked: string | null
   if (loaded === false) return null;
   if (service.port !== PORT)
     throw new Error(
-      `${PACKAGE}'s service uses port ${service.port}. Set ${ENV}_PORT to that port or rerun script/setup --service.`,
+      `${PACKAGE}'s service uses port ${service.port}. Set ${ENV}_PORT to that port or rerun ${SETUP} --service.`,
     );
   return { unchecked: loaded === true ? null : loaded };
 }
@@ -1124,8 +1140,8 @@ async function waitForService(
   }
   throw new Error(
     unchecked === null
-      ? `${PACKAGE}'s service did not answer with this package's code (${silent}). Check it with script/setup --check.`
-      : `${PACKAGE}'s service did not answer with this package's code (${silent}), and whether launchd has it loaded could not be checked: ${unchecked}. Check it with script/setup --check.`,
+      ? `${PACKAGE}'s service did not answer with this package's code (${silent}). Check it with ${SETUP} --check.`
+      : `${PACKAGE}'s service did not answer with this package's code (${silent}), and whether launchd has it loaded could not be checked: ${unchecked}. Check it with ${SETUP} --check.`,
   );
 }
 

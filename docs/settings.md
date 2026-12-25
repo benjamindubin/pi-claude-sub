@@ -66,7 +66,9 @@ Run `script/setup --revert-service` to remove the service without changing the r
 
 Give `PI_CLAUDE_SUB_PYTHON` as an absolute path. A relative one works only while the endpoint starts from Pi itself, not through the desktop session.
 
-The bridge looks for `claude`, `node` and `python3` only in the absolute entries of `PATH`. A relative or an empty entry names the folder you open in Pi, which must not choose the program.
+The bridge looks for `claude`, `node` and `python3` only in the absolute entries of `PATH`. A relative or an empty entry leads into the folder you open in Pi, which must not choose the program. For the same reason, the bridge and `script/setup` ignore `PYTHONPATH` and every other variable whose name begins with `PYTHON`, and setup ignores `NODE_PATH`. `NODE_OPTIONS` applies to setup, as it does to Pi.
+
+The bridge does not use `CLAUDE_CONFIG_DIR`. It always uses the Claude Code sign-in of your home folder.
 
 | Variable | Default | What it changes |
 |---|---|---|

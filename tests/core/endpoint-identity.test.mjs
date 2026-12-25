@@ -263,7 +263,7 @@ test("a loaded service that never answers is named with what each status request
     await assert.rejects(ext.ensureEndpoint(), (/** @type {any} */ error) => {
       assert.match(
         String(error?.message),
-        /service did not answer with this package's code \((\d+) unanswered status requests: \1 got no answer within 0\.8 s; this Pi's event loop was held up for at most \d+ ms at a time\)\. Check it with script\/setup --check\./,
+        /service did not answer with this package's code \((\d+) unanswered status requests: \1 got no answer within 0\.8 s; this Pi's event loop was held up for at most \d+ ms at a time\)\. Check it with '?\/.*\/script\/setup'? --check\./,
       );
       return true;
     });
