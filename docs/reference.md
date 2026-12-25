@@ -154,7 +154,7 @@ Delegated runs, command lines with `--model`, `--models`, or `--provider`, `resu
 
 The endpoint is a local server between Pi and Claude Code. It listens on `127.0.0.1:18766` and serves every Pi window.
 
-It accepts connections only from this computer and refuses requests that come from a web page. It has no password. Any program or user account on the computer can read its status and send model requests that use your Claude plan.
+It accepts connections only from this computer. It refuses model requests and commands that come from a web page, and a web page cannot read its other answers. It has no password. Any program or user account on the computer can read its status and send model requests that use your Claude plan.
 
 ### When it starts and stops
 

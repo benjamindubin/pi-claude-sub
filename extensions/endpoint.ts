@@ -200,11 +200,31 @@ const LOCK_WRITE_MS = 2_000;
 const CANCEL_TIMEOUT_MS = 3000;
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** The program an absolute entry of PATH holds. A relative or an empty entry names the folder that Pi is opened in, and
+ * that folder must not choose a program. */
+export function programOnPath(name: string): string | undefined {
+  const files = (process.env.PATH ?? "").split(delimiter).filter(isAbsolute);
+  return files
+    .map((folder) => join(folder, name))
+    .find((file) => {
+      try {
+        accessSync(file, constants.X_OK);
+        return statSync(file).isFile();
+      } catch {
+        return false;
+      }
+    });
+}
+
+/** macOS's launchctl by its full path, or the one that `<ENV>_LAUNCHCTL` names. */
+export const launchctl = () => env("LAUNCHCTL") ?? "/bin/launchctl";
+
+const SYSTEM_PYTHON = "/usr/bin/python3";
+const systemPython = existsSync(SYSTEM_PYTHON) ? SYSTEM_PYTHON : (programOnPath("python3") ?? SYSTEM_PYTHON);
+
 /** macOS's own python3 runs the endpoint, so removing another Python leaves the bridge working. */
 export function python(): string {
-  const configured = env("PYTHON");
-  if (configured) return configured;
-  return existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
+  return env("PYTHON") || systemPython;
 }
 
 // ── Who may own the endpoint ─────────────────────────────────────────────────────────────────────────────────
@@ -597,7 +617,6 @@ function alive(pid: number): boolean {
 }
 
 const PROCESS_TABLE = join(ROOT, "endpoint", "core", "process_table.py");
-const tablePython = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
 
 /** Whether the named process and start time still match. Falls back to the kernel process table when `/bin/ps` cannot
  * run (such as inside a macOS sandbox), and to an answering pid when neither can tell. */
@@ -616,7 +635,7 @@ export function processRunning(pid: number, start: number): boolean {
     return Number.isNaN(observed) || Math.abs(observed - start) <= 3;
   }
   if (!listed.error) return false;
-  const inspected = spawnSync(tablePython, ["-B", PROCESS_TABLE, "info", String(pid)], { encoding: "utf8" });
+  const inspected = spawnSync(systemPython, ["-B", PROCESS_TABLE, "info", String(pid)], { encoding: "utf8" });
   if (inspected.error || inspected.status !== 0) return true;
   const fields = String(inspected.stdout ?? "")
     .trim()
@@ -939,7 +958,6 @@ export function launchctlAnswer(code: number | null, signal: string | null): boo
 }
 
 const START_SUPERVISOR = join(ROOT, "endpoint", "core", "start_supervisor.py");
-const supervisorPython = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
 const endpointArgs = () => [
   python(),
   ENDPOINT,
@@ -1018,7 +1036,7 @@ function serviceLoaded(deadline: number): Promise<boolean | string> {
     };
     let child: ChildProcess;
     try {
-      child = spawn(env("LAUNCHCTL") ?? "launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${SERVICE_LABEL}`], {
+      child = spawn(launchctl(), ["print", `gui/${process.getuid?.() ?? 0}/${SERVICE_LABEL}`], {
         stdio: "ignore",
       });
     } catch (error: any) {
@@ -1304,11 +1322,11 @@ async function attemptStart(
     if (desktop) {
       const label = `${GUI_START_LABEL}.${randomBytes(8).toString("hex")}`;
       const folder = join(STATE_DIR, label);
-      const launchctl = env("LAUNCHCTL") ?? "/bin/launchctl";
-      const task = [launchctl.includes("/") ? resolve(launchctl) : launchctl, `${domain}/${label}`, folder];
+      const program = launchctl();
+      const task = [program.includes("/") ? resolve(program) : program, `${domain}/${label}`, folder];
       try {
         const plist = await guiJobPlist(
-          [supervisorPython, "-B", START_SUPERVISOR, "--desktop-job", ...task, ...parameters],
+          [systemPython, "-B", START_SUPERVISOR, "--desktop-job", ...task, ...parameters],
           label,
           deadline,
         );
@@ -1322,7 +1340,7 @@ async function attemptStart(
     const out = openSync(join(STATE_DIR, "endpoint.log"), "a", 0o600);
     let child: ChildProcess;
     try {
-      child = spawn(supervisorPython, ["-B", "-u", START_SUPERVISOR, ...parameters], {
+      child = spawn(systemPython, ["-B", "-u", START_SUPERVISOR, ...parameters], {
         detached: true,
         stdio: ["pipe", "pipe", out],
         env: endpointEnvironment(),

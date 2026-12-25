@@ -93,6 +93,49 @@ class ModelListTest(unittest.TestCase):
             self.assertFalse(connector.identity_matches("claude-other-6-1", identity), alias)
 
 
+class ProgramOnPathTest(unittest.TestCase):
+    """Which node and which claude are used. PATH can hold a relative or an empty entry, which names the folder that Pi
+    is opened in, and that folder must not choose a program."""
+
+    def program(self, prefix: str, name: str) -> Path:
+        program = temp_folder(self, prefix) / name
+        program.write_text("#!/bin/sh\n")
+        program.chmod(0o755)
+        return program
+
+    def opened(self, name: str) -> None:
+        """Work in a folder that holds a program of this name, also in node_modules/.bin."""
+        planted = self.program("opened-", name)
+        (planted.parent / "node_modules/.bin").mkdir(parents=True)
+        os.link(planted, planted.parent / "node_modules/.bin" / name)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(planted.parent)
+
+    def test_the_node_on_path_comes_before_the_fixed_places(self) -> None:
+        # Setup checks the version of the Node on PATH. An older one can be left in a fixed place.
+        chosen, left = self.program("path-", "node"), self.program("fixed-", "node")
+        self.opened("node")
+        with mock.patch.object(claude_connector, "NODE_CANDIDATES", (str(left),)):
+            for path in (f"{chosen.parent}", f"./node_modules/.bin:{chosen.parent}", f":{chosen.parent}:"):
+                with self.subTest(path=path), mock.patch.dict(os.environ, {"PATH": path}):
+                    self.assertEqual(claude_connector.node_executable(), chosen)
+            for path in (str(temp_folder(self, "none-")), "./node_modules/.bin", ".", ":", ""):
+                with self.subTest(path=path), mock.patch.dict(os.environ, {"PATH": path}):
+                    self.assertEqual(claude_connector.node_executable(), left, "as in a job with a minimal PATH")
+
+    def test_the_claude_of_the_opened_folder_is_passed_over(self) -> None:
+        chosen = self.program("path-", "claude")
+        self.opened("claude")
+        with mock.patch.object(Path, "home", return_value=temp_folder(self, "home-")):
+            for path in (f"./node_modules/.bin:{chosen.parent}", f":{chosen.parent}:"):
+                with self.subTest(path=path), mock.patch.dict(os.environ, {"PATH": path}):
+                    os.environ.pop(claude_connector.CLAUDE_ENV, None)
+                    self.assertEqual(claude_connector.find_claude(), chosen)
+            with mock.patch.dict(os.environ, {"PATH": "./node_modules/.bin:"}):
+                os.environ.pop(claude_connector.CLAUDE_ENV, None)
+                self.assertRaisesRegex(ProviderError, "was not found", claude_connector.find_claude)
+
+
 class UsageIdentityTest(unittest.TestCase):
     def test_claude_names_the_member_before_the_organization_without_using_the_email(self) -> None:
         home = temp_folder(self, "claude-account-")

@@ -106,7 +106,7 @@ PROJECT_FD_ENV = "PI_BRIDGE_CLAUDE_PROJECT_FD"
 PROJECT_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # Claude Code resolves these aliases to the newest model of each line.
 ALIASES = ("fable", "opus", "sonnet", "haiku")
-# The Node the worker runs on: a fixed Homebrew path first, so a minimal PATH still finds it.
+# Where the worker's Node is looked for when PATH has none, as in a job with a minimal PATH.
 NODE_CANDIDATES = ("/opt/homebrew/bin/node", "/usr/local/bin/node")
 WORKER = HERE / "claude_sdk_worker.mjs"
 # Where Node finds the SDK: in this package's own node_modules (a clone) or in one above it (an install from npm).
@@ -150,6 +150,13 @@ CLAUDE_ENV = f"{provider_core.ENV_PREFIX}_CLAUDE"
 VERSION_SECONDS = 15.0
 
 
+def program_on_path(name: str) -> str | None:
+    """The program an absolute entry of PATH holds. A relative or an empty entry names the folder that Pi is opened in,
+    and that folder must not choose a program."""
+    folders = [folder for folder in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(folder)]
+    return shutil.which(name, path=os.pathsep.join(folders)) if folders else None
+
+
 def find_claude() -> Path:
     """The installed Claude Code: `<ENV_PREFIX>_CLAUDE`, else `claude` on PATH, then `~/.local/bin/claude`. A
     configured path that is not an absolute executable file, including an empty one, is an error, never a reason to run
@@ -166,7 +173,7 @@ def find_claude() -> Path:
             " unset it to use the claude on PATH",
         )
     home = Path.home()
-    candidates = [shutil.which("claude"), str(home / ".local/bin/claude")]
+    candidates = [program_on_path("claude"), str(home / ".local/bin/claude")]
     for candidate in candidates:
         if candidate and os.path.isabs(candidate) and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return Path(candidate)
@@ -711,13 +718,13 @@ def read_probe(proc: subprocess.Popen[bytes], options: dict[str, Any], what: str
 
 
 def node_executable() -> Path:
-    """The absolute Node the worker runs on."""
+    """The absolute Node the worker runs on: the one on PATH, whose version setup checked, before the fixed places."""
+    found = program_on_path("node")
+    if found:
+        return Path(found)
     for candidate in NODE_CANDIDATES:
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return Path(candidate)
-    found = shutil.which("node")
-    if found and os.path.isabs(found):
-        return Path(found)
     raise ProviderError(
         MISSING,
         "api_error",

@@ -273,6 +273,7 @@
         "tests.unit.test_claude_connector.PoolWindowsTest",
         "tests.unit.test_claude_connector.ProbeEnvironmentTest",
         "tests.unit.test_claude_connector.ProbeSignInTest",
+        "tests.unit.test_claude_connector.ProgramOnPathTest",
         "tests.unit.test_claude_connector.ReplayNameTest",
         "tests.unit.test_claude_connector.RetryTest",
         "tests.unit.test_claude_connector.ShutdownTest",
@@ -301,7 +302,7 @@
         "-B"
       ],
       "sandbox": true,
-      "expect": 194
+      "expect": 196
     },
     {
       "name": "unit-py-host",
