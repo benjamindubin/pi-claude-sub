@@ -13,6 +13,18 @@ const SHA = "1111111111111111111111111111111111111111";
 const REPO = "example/pi-example";
 
 /**
+ * The lines of one job, without comments, so a word in a comment never counts.
+ * @param {string} name
+ */
+function job(name) {
+  const lines = workflow.split("\n").filter((line) => !line.trim().startsWith("#"));
+  const start = lines.indexOf(`  ${name}:`);
+  assert.ok(start >= 0, `the workflow has the job "${name}"`);
+  const end = lines.findIndex((line, i) => i > start && /^ {0,2}\S/.test(line));
+  return lines.slice(start + 1, end < 0 ? undefined : end).join("\n");
+}
+
+/**
  * The shell script of the step with this name, without its YAML indentation.
  * @param {string} name
  */
@@ -66,7 +78,16 @@ function runGuard(w) {
       "",
     ].join("\n"),
   );
-  writeFileSync(join(dir, "git"), `#!/bin/sh\nexit ${w.onMain ? 0 : 1}\n`);
+  // git answers only the question whether the tagged commit is on main.
+  writeFileSync(
+    join(dir, "git"),
+    [
+      "#!/bin/sh",
+      `[ "$*" = "merge-base --is-ancestor ${SHA} origin/main" ] || { echo "unexpected git call: $*" >&2; exit 2; }`,
+      `exit ${w.onMain ? 0 : 1}`,
+      "",
+    ].join("\n"),
+  );
   chmodSync(join(dir, "gh"), 0o755);
   chmodSync(join(dir, "git"), 0o755);
   const result = spawnSync("bash", ["guard.sh"], {
@@ -86,11 +107,16 @@ function runGuard(w) {
 
 test("the workflow verifies first and gates publish behind the release environment and Trusted Publishing", () => {
   assert.match(workflow, /tags: \["v\*"\]/);
-  assert.match(workflow, /verify:\n/);
-  assert.match(workflow, /publish:\n\s+needs: verify\n\s+environment: release\n/);
-  assert.match(workflow, /node script\/check-package\.mjs --release\n\s+env:\n\s+GH_TOKEN: \$\{\{ github\.token \}\}/);
-  assert.match(workflow, /id-token: write/);
-  assert.match(workflow, /npm publish --access public/);
+  assert.match(
+    job("verify"),
+    /node script\/check-package\.mjs --release\n\s+env:\n\s+GH_TOKEN: \$\{\{ github\.token \}\}/,
+  );
+  assert.match(job("publish"), /^ {4}needs: verify\n {4}environment: release\n/);
+  assert.match(job("publish"), /^ {6}- run: npm publish --access public$/m);
+  // Only the publish job, behind the approval, may ask npm to trust it.
+  assert.match(job("publish"), /^ {4}permissions:\n {6}contents: read\n {6}id-token: write$/m);
+  const granted = workflow.split("\n").filter((line) => line.trim() === "id-token: write");
+  assert.equal(granted.length, 1, "one job alone gets id-token: write");
   assert.doesNotMatch(workflow, /owner\/install/);
 });
 
