@@ -2234,7 +2234,7 @@ const invalidServiceExitTimeout = () =>
 /** @param {string[]} args */
 function launchctl(args) {
   // launchd enforces the installed job's ExitTimeOut on bootout, not the value for a replacement job.
-  return run(shared.env("LAUNCHCTL") ?? "launchctl", args, args[0] === "bootout" ? 0 : 30_000);
+  return run(shared.launchctl(), args, args[0] === "bootout" ? 0 : 30_000);
 }
 
 /** @param {import('../extensions/endpoint.ts').ServiceAddress} service */

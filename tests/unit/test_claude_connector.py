@@ -93,6 +93,49 @@ class ModelListTest(unittest.TestCase):
             self.assertFalse(connector.identity_matches("claude-other-6-1", identity), alias)
 
 
+class ProgramOnPathTest(unittest.TestCase):
+    """Which node and which claude are used. PATH can hold a relative or an empty entry, which names the folder that Pi
+    is opened in, and that folder must not choose a program."""
+
+    def program(self, prefix: str, name: str) -> Path:
+        program = temp_folder(self, prefix) / name
+        program.write_text("#!/bin/sh\n")
+        program.chmod(0o755)
+        return program
+
+    def opened(self, name: str) -> None:
+        """Work in a folder that holds a program of this name, also in node_modules/.bin."""
+        planted = self.program("opened-", name)
+        (planted.parent / "node_modules/.bin").mkdir(parents=True)
+        os.link(planted, planted.parent / "node_modules/.bin" / name)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(planted.parent)
+
+    def test_the_node_on_path_comes_before_the_fixed_places(self) -> None:
+        # Setup checks the version of the Node on PATH. An older one can be left in a fixed place.
+        chosen, left = self.program("path-", "node"), self.program("fixed-", "node")
+        self.opened("node")
+        with mock.patch.object(claude_connector, "NODE_CANDIDATES", (str(left),)):
+            for path in (f"{chosen.parent}", f"./node_modules/.bin:{chosen.parent}", f":{chosen.parent}:"):
+                with self.subTest(path=path), mock.patch.dict(os.environ, {"PATH": path}):
+                    self.assertEqual(claude_connector.node_executable(), chosen)
+            for path in (str(temp_folder(self, "none-")), "./node_modules/.bin", ".", ":", ""):
+                with self.subTest(path=path), mock.patch.dict(os.environ, {"PATH": path}):
+                    self.assertEqual(claude_connector.node_executable(), left, "as in a job with a minimal PATH")
+
+    def test_the_claude_of_the_opened_folder_is_passed_over(self) -> None:
+        chosen = self.program("path-", "claude")
+        self.opened("claude")
+        with mock.patch.object(Path, "home", return_value=temp_folder(self, "home-")):
+            for path in (f"./node_modules/.bin:{chosen.parent}", f":{chosen.parent}:"):
+                with self.subTest(path=path), mock.patch.dict(os.environ, {"PATH": path}):
+                    os.environ.pop(claude_connector.CLAUDE_ENV, None)
+                    self.assertEqual(claude_connector.find_claude(), chosen)
+            with mock.patch.dict(os.environ, {"PATH": "./node_modules/.bin:"}):
+                os.environ.pop(claude_connector.CLAUDE_ENV, None)
+                self.assertRaisesRegex(ProviderError, "was not found", claude_connector.find_claude)
+
+
 class UsageIdentityTest(unittest.TestCase):
     def test_claude_names_the_member_before_the_organization_without_using_the_email(self) -> None:
         home = temp_folder(self, "claude-account-")
@@ -1510,6 +1553,40 @@ class PaidUseTest(unittest.TestCase):
             self.assertEqual(
                 (spent or {}).get("limit"), "weekly limit", "the 5-hour limit is free again, the week is not"
             )
+
+    def test_a_used_up_limit_stops_requests_while_the_account_cannot_be_read(self) -> None:
+        account = self.home / ".claude.json"
+        account.unlink()
+        self.report("claude-opus-5-5")
+        self.assertEqual(self.stopped(), list(self.MODELS), "saved without an account")
+        self.sign_in(self.MEMBER)
+        self.assertEqual(self.stopped(), list(self.MODELS), "it may be this account's")
+        self.read_usage(weekly=40)
+        self.assertEqual(self.stopped(), [], "a reading with allowance left ends it")
+        self.report("claude-opus-5-5")
+        account.write_text("{")
+        self.assertEqual(self.stopped(), list(self.MODELS), "saved for an account, which cannot be read now")
+
+    def test_a_reading_ends_the_stop_while_the_account_cannot_be_read(self) -> None:
+        self.report("claude-opus-5-5")
+        (self.home / ".claude.json").unlink()
+        self.assertEqual(self.stopped(), list(self.MODELS))
+        self.read_usage(weekly=40)
+        self.assertEqual(self.stopped(), [], "the reading is of the account that answers now")
+
+    def test_a_limit_saved_without_an_account_does_not_stay_with_the_next_one(self) -> None:
+        (self.home / ".claude.json").unlink()
+        self.report("claude-opus-5-5")
+        self.sign_in(self.OTHER)
+        self.read_usage(weekly=40)
+        self.assertEqual(self.stopped(), [])
+
+    def test_a_limit_without_an_account_or_a_reset_time_holds_an_hour(self) -> None:
+        (self.home / ".claude.json").unlink()
+        self.report("claude-opus-5-5", resetsAt=None)
+        self.assertEqual(self.stopped(), list(self.MODELS))
+        with mock.patch.object(time, "time", return_value=time.time() + 3601):
+            self.assertEqual(self.stopped(), [])
 
     def test_a_used_up_bucket_stops_its_family_before_the_model_list_is_known(self) -> None:
         self.read_usage(weekly=40, fable=100, models=("fable", "opus", "sonnet", "haiku"))

@@ -62,11 +62,17 @@ Run `script/setup --revert-service` to remove the service without changing the r
 
 ## Environment variables
 
-`PI_CLAUDE_SUB_STATE_DIR`, `PI_CLAUDE_SUB_CATALOG_DIR`, `PI_CLAUDE_SUB_PYTHON`, `PI_CLAUDE_SUB_SECURITY` and `PI_CLAUDE_SUB_SIGN_IN_FILES` accept a relative path, which means that path from the folder you start Pi or `script/setup` in. A program name without a `/`, such as `python3`, is looked up on `PATH` instead. `PI_CLAUDE_SUB_CLAUDE` must be an absolute path, as its row says, and the bridge ignores a relative `XDG_STATE_HOME`.
+`PI_CLAUDE_SUB_STATE_DIR`, `PI_CLAUDE_SUB_CATALOG_DIR`, `PI_CLAUDE_SUB_SECURITY` and `PI_CLAUDE_SUB_SIGN_IN_FILES` accept a relative path, which means that path from the folder you start Pi or `script/setup` in. `PI_CLAUDE_SUB_CLAUDE` must be an absolute path, as its row says, and the bridge ignores a relative `XDG_STATE_HOME`.
+
+Give `PI_CLAUDE_SUB_PYTHON` as an absolute path. A relative one works only while the endpoint starts from Pi itself, not through the desktop session.
+
+The bridge looks for `claude`, `node` and `python3` only in the absolute entries of `PATH`. A relative or an empty entry leads into the folder you open in Pi, which must not choose the program. For the same reason, the bridge and `script/setup` ignore `PYTHONPATH` and every other variable whose name begins with `PYTHON`, and setup ignores `NODE_PATH`. `NODE_OPTIONS` applies to setup, as it does to Pi.
+
+The bridge does not use `CLAUDE_CONFIG_DIR`. It always uses the Claude Code sign-in of your home folder.
 
 | Variable | Default | What it changes |
 |---|---|---|
-| `PI_CLAUDE_SUB_CLAUDE` | `claude` on `PATH`, then `~/.local/bin/claude` | The Claude Code program. When set, even to an empty value, it must be an absolute path to an executable file. Otherwise requests are refused with that reason, and no other Claude Code runs |
+| `PI_CLAUDE_SUB_CLAUDE` | `claude` on `PATH`, then `~/.local/bin/claude` | The Claude Code program. When set, even to an empty value, it must be an absolute path to an executable file. Otherwise requests are refused with that reason, and no other Claude Code answers them |
 | `PI_CLAUDE_SUB_PORT` | `18766` | The endpoint's port |
 | `PI_CLAUDE_SUB_STATE_DIR` | `$XDG_STATE_HOME/pi-claude-sub` when `XDG_STATE_HOME` is an absolute path, else `~/.local/state/pi-claude-sub` | The state folder |
 | `PI_CLAUDE_SUB_CATALOG_DIR` | `catalog` in the state folder | The folder for saved model lists |
@@ -76,7 +82,7 @@ Run `script/setup --revert-service` to remove the service without changing the r
 | `PI_CLAUDE_SUB_USAGE_REFRESH_SECONDS` | `usageRefreshSeconds`, else `900` | Seconds between background service usage refreshes. This override is for tests; `0` disables background refresh |
 | `PI_CLAUDE_SUB_PYTHON` | `/usr/bin/python3`, else `python3` on `PATH` | The Python that runs the on-demand endpoint and probes. The service always uses the system Python |
 | `PI_CLAUDE_SUB_LAUNCH_AGENTS_DIR` | `~/Library/LaunchAgents` | LaunchAgent folder override for tests |
-| `PI_CLAUDE_SUB_LAUNCHCTL` | `launchctl` on `PATH` | LaunchAgent command override for tests |
+| `PI_CLAUDE_SUB_LAUNCHCTL` | `/bin/launchctl` | LaunchAgent command override for tests |
 | `PI_CLAUDE_SUB_SECURITY` | `/usr/bin/security` | The program `script/setup --check`, the endpoint, and the extension ask whether this session can open the login Keychain. It also reads Claude Code's sign-in item there, to learn when the sign-in expires. The [reference page](reference.md#the-sign-in-check) says when |
 | `PI_CLAUDE_SUB_SIGN_IN_FILES` | unset | The files, separated by `:`, where Claude Code keeps a sign-in it reads without the login Keychain. When set, it replaces the list under the `signInFiles` key of `bridge.json`. This package's `bridge.json` has no such key, so its list is empty. This variable is meant for tests. `script/setup --check`, the endpoint, and the extension read it. The [reference page](reference.md#the-sign-in-check) says how |
 | `PI_CLAUDE_SUB_DISCOVERY_SECONDS` | `1800` | How often, in seconds, Pi asks Claude Code for the model list again while it runs |

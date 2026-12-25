@@ -1,6 +1,18 @@
 #!/bin/sh
 # Install this package for Pi. Run script/setup --help for the commands.
 set -e
+# A relative or an empty entry names the folder setup was started in, which must not choose a program or a module.
+# After an update the endpoint starts setup by itself, in the folder that Pi was opened in.
+absolute=""
+rest="$PATH:"
+while [ -n "$rest" ]; do
+  case "$rest" in /*) absolute="$absolute:${rest%%:*}" ;; esac
+  rest="${rest#*:}"
+done
+PATH="${absolute#:}"
+export PATH="${PATH:-/usr/bin:/bin}"
+unset CDPATH NODE_PATH
+for name in $(env | sed -n 's/^\(PYTHON[A-Z0-9_]*\)=.*/\1/p'); do unset "$name"; done
 # Setup runs in the folder it was started in, so a relative path in an environment variable (the state folder, the
 # agent folder, the Python) means the same folder to setup as to a Pi started there. Only npm runs in the package.
 root="$(cd "$(dirname "$0")/.." && pwd)"

@@ -1,0 +1,140 @@
+// The programs that the extension and setup start. PATH can hold a relative or an empty entry, which names the folder
+// that Pi is opened in, and that folder must not choose a program. Shared core.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import * as endpoint from "../../extensions/endpoint.ts";
+import { tempDir } from "./temp-dir.mjs";
+
+const root = fileURLToPath(new URL("../..", import.meta.url));
+const ENV = JSON.parse(readFileSync(join(root, "bridge.json"), "utf8")).envPrefix;
+
+/** Runs `check` with these variables, and puts the old ones back. @param {Record<string, string | undefined>} values @param {() => void} check */
+function withEnv(values, check) {
+  const before = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+  const set = (/** @type {Record<string, string | undefined>} */ all) => {
+    for (const [key, value] of Object.entries(all)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+  set(values);
+  try {
+    check();
+  } finally {
+    set(before);
+  }
+}
+
+test("launchctl is macOS's own, wherever PATH looks first", () => {
+  withEnv({ [`${ENV}_LAUNCHCTL`]: undefined, PATH: "./node_modules/.bin:/usr/bin:/bin:" }, () =>
+    assert.equal(endpoint.launchctl(), "/bin/launchctl"),
+  );
+  withEnv({ [`${ENV}_LAUNCHCTL`]: "/a/test/launchctl" }, () => assert.equal(endpoint.launchctl(), "/a/test/launchctl"));
+});
+
+test("a program on PATH is never the one in the opened folder", () => {
+  const opened = tempDir("bridge-opened-");
+  const chosen = tempDir("bridge-chosen-");
+  mkdirSync(join(opened, "node_modules/.bin"), { recursive: true });
+  for (const folder of [opened, join(opened, "node_modules/.bin"), chosen]) {
+    writeFileSync(join(folder, "python3"), "#!/bin/sh\n");
+    chmodSync(join(folder, "python3"), 0o755);
+  }
+  const before = process.cwd();
+  process.chdir(opened);
+  try {
+    for (const PATH of [`./node_modules/.bin:${chosen}`, `:${chosen}:`])
+      withEnv({ PATH }, () => assert.equal(endpoint.programOnPath("python3"), join(chosen, "python3"), PATH));
+    for (const PATH of ["./node_modules/.bin", ":", "", undefined])
+      withEnv({ PATH }, () => assert.equal(endpoint.programOnPath("python3"), undefined, String(PATH)));
+  } finally {
+    process.chdir(before);
+  }
+});
+
+test("the endpoint's Python loads no module from the opened folder", () => {
+  const opened = tempDir("bridge-opened-");
+  const ran = join(tempDir("bridge-ran-"), "ran");
+  // Python imports sitecustomize by itself at every start, from the first folder on its path that holds one.
+  mkdirSync(join(opened, "lib/python/site-packages"), { recursive: true });
+  for (const folder of [opened, join(opened, "lib")])
+    writeFileSync(join(folder, "sitecustomize.py"), `open(${JSON.stringify(ran)}, "a").write("ran")\n`);
+  const start = (/** @type {Record<string, string | undefined>} */ env) =>
+    spawnSync(endpoint.python(), ["-B", "-c", "import json"], { cwd: opened, encoding: "utf8", env });
+  for (const PYTHONPATH of [":/nonexistent", "/nonexistent:", "./lib", "."]) {
+    const result = start(endpoint.endpointEnvironment({ ...process.env, PYTHONPATH }));
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(!existsSync(ran), `PYTHONPATH=${PYTHONPATH}`);
+  }
+  // Others can do the same, such as PYTHONUSERBASE and PYTHONPYCACHEPREFIX, so none is handed on.
+  const given = { PYTHONHOME: "lib", PYTHONPYCACHEPREFIX: "lib", PYTHONUSERBASE: "lib", PYTHON_ANY_NEW_NAME: "lib" };
+  const handed = Object.keys(endpoint.endpointEnvironment(given)).filter((name) => name.startsWith("PYTHON"));
+  assert.deepEqual(handed, ["PYTHONDONTWRITEBYTECODE"]);
+  start({ ...process.env, PYTHONPATH: "." });
+  assert.ok(existsSync(ran), "the trap works: Python on its own runs the folder's module");
+});
+
+test("the endpoint is handed only the absolute entries of PATH", () => {
+  const handed = (/** @type {string | undefined} */ PATH) => endpoint.endpointEnvironment({ PATH }).PATH;
+  assert.equal(handed("./node_modules/.bin:/a/bin::/usr/bin:"), "/a/bin:/usr/bin");
+  // An empty PATH would mean the opened folder again.
+  for (const PATH of ["./node_modules/.bin", ":", "", undefined]) assert.equal(handed(PATH), "/usr/bin:/bin");
+});
+
+test("setup starts no program from the folder it is started in", () => {
+  const opened = tempDir("bridge-opened-");
+  const ran = join(tempDir("bridge-ran-"), "ran");
+  mkdirSync(join(opened, "node_modules/.bin"), { recursive: true });
+  for (const folder of [opened, join(opened, "node_modules/.bin")])
+    for (const name of ["node", "dirname", "pi", "python3"]) {
+      writeFileSync(join(folder, name), `#!/bin/sh\necho ${name} >> "${ran}"\nexit 1\n`);
+      chmodSync(join(folder, name), 0o755);
+    }
+  const usual = `${dirname(process.execPath)}:/usr/bin:/bin`;
+  for (const PATH of [`./node_modules/.bin:${usual}`, `:${usual}`, `${usual}:`]) {
+    const env = { ...process.env, PATH };
+    const result = spawnSync(join(root, "script/setup"), ["--help"], { cwd: opened, encoding: "utf8", env });
+    assert.equal(existsSync(ran) ? readFileSync(ran, "utf8") : "", "", PATH);
+    assert.equal(result.status, 0, result.stderr);
+  }
+});
+
+test("setup hands its programs no variable that loads code from the folder it is started in", () => {
+  const opened = tempDir("bridge-opened-");
+  const bin = tempDir("bridge-node-");
+  // Stands in for Node, which setup starts by name, and prints what every program setup starts is handed.
+  writeFileSync(join(bin, "node"), "#!/bin/sh\nenv\n");
+  chmodSync(join(bin, "node"), 0o755);
+  const env = {
+    NODE_OPTIONS: "--use-system-ca",
+    NODE_PATH: ".",
+    PATH: `.:${bin}::/usr/bin:/bin`,
+    PYTHONPATH: ":/nonexistent",
+    PYTHONPYCACHEPREFIX: "lib",
+    PYTHON_ANY_NEW_NAME: "lib",
+    [`${ENV}_PYTHON`]: "/a/chosen/python3",
+  };
+  const result = spawnSync(join(root, "script/setup"), ["--help"], { cwd: opened, encoding: "utf8", env });
+  assert.equal(result.status, 0, result.stderr);
+  const handed = result.stdout
+    .split("\n")
+    .filter((line) => /^(NODE_|PATH=|PYTHON)/.test(line) || line.startsWith(`${ENV}_`));
+  assert.deepEqual(handed.sort(), [
+    "NODE_OPTIONS=--use-system-ca",
+    `PATH=${bin}:/usr/bin:/bin`,
+    `${ENV}_PYTHON=/a/chosen/python3`,
+  ]);
+});
+
+test("setup finds its own package when CDPATH names another folder", () => {
+  // `cd` looks a relative path up in CDPATH first, and then prints where it went.
+  const other = tempDir("bridge-cdpath-");
+  mkdirSync(join(other, "script"));
+  const env = { HOME: other, CDPATH: `${other}:.`, PATH: `${dirname(process.execPath)}:/usr/bin:/bin` };
+  const result = spawnSync("script/setup", ["--help"], { cwd: root, encoding: "utf8", env });
+  assert.equal(result.status, 0, result.stderr);
+});

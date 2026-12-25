@@ -98,10 +98,16 @@ export const STATE_DIR = stateFolder();
 export function endpointEnvironment(
   environment: Record<string, string | undefined> = process.env,
 ): Record<string, string | undefined> {
+  // The endpoint needs only its own modules and Python's. Python's variables, such as PYTHONPATH, can load others, also
+  // from the opened folder.
+  const kept = Object.entries(environment).filter(([name]) => !name.startsWith("PYTHON"));
   const decided: Record<string, string | undefined> = {
-    ...environment,
+    ...Object.fromEntries(kept),
     PYTHONDONTWRITEBYTECODE: "1",
     [`${ENV}_STATE_DIR`]: stateFolder(environment),
+    // The endpoint starts in the folder that Pi is opened in, and hands this on to every program it starts, also to
+    // setup after an update. An empty PATH would name that folder again.
+    PATH: absoluteFolders(environment.PATH).join(delimiter) || "/usr/bin:/bin",
   };
   for (const name of ["CATALOG_DIR", ...(CONFIG.endpointPathSettings ?? [])]) {
     const key = `${ENV}_${name}`;
@@ -200,11 +206,35 @@ const LOCK_WRITE_MS = 2_000;
 const CANCEL_TIMEOUT_MS = 3000;
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** The absolute entries of a PATH. A relative or an empty entry names the folder that Pi is opened in, and that folder
+ * must not choose a program. */
+function absoluteFolders(path = ""): string[] {
+  return path.split(delimiter).filter(isAbsolute);
+}
+
+/** The program an absolute entry of PATH holds. */
+export function programOnPath(name: string): string | undefined {
+  return absoluteFolders(process.env.PATH)
+    .map((folder) => join(folder, name))
+    .find((file) => {
+      try {
+        accessSync(file, constants.X_OK);
+        return statSync(file).isFile();
+      } catch {
+        return false;
+      }
+    });
+}
+
+/** macOS's launchctl by its full path, or the one that `<ENV>_LAUNCHCTL` names. */
+export const launchctl = () => env("LAUNCHCTL") ?? "/bin/launchctl";
+
+const SYSTEM_PYTHON = "/usr/bin/python3";
+const systemPython = existsSync(SYSTEM_PYTHON) ? SYSTEM_PYTHON : (programOnPath("python3") ?? SYSTEM_PYTHON);
+
 /** macOS's own python3 runs the endpoint, so removing another Python leaves the bridge working. */
 export function python(): string {
-  const configured = env("PYTHON");
-  if (configured) return configured;
-  return existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
+  return env("PYTHON") || systemPython;
 }
 
 // ── Who may own the endpoint ─────────────────────────────────────────────────────────────────────────────────
@@ -218,9 +248,12 @@ export function shellQuote(text: string): string {
   return `'${text.replace(/'/g, "'\\''")}'`;
 }
 
+/** This package's setup by its full path, so a command that a message names runs from any folder. */
+const SETUP = shellQuote(join(ROOT, "script", "setup"));
+
 /** The command that starts the endpoint outside a Pi that may not own it, as an error message names it, with the
  * package folder quoted so it runs as printed from any folder. */
-export const START_COMMAND = `${shellQuote(join(ROOT, "script", "setup"))} --start-endpoint`;
+export const START_COMMAND = `${SETUP} --start-endpoint`;
 
 /** Why a Pi may not own the endpoint: a delegated run, or a state folder it cannot write (with the system's code). */
 export type NotOwner = { delegated: true } | { delegated: false; code: string };
@@ -597,7 +630,6 @@ function alive(pid: number): boolean {
 }
 
 const PROCESS_TABLE = join(ROOT, "endpoint", "core", "process_table.py");
-const tablePython = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
 
 /** Whether the named process and start time still match. Falls back to the kernel process table when `/bin/ps` cannot
  * run (such as inside a macOS sandbox), and to an answering pid when neither can tell. */
@@ -616,7 +648,10 @@ export function processRunning(pid: number, start: number): boolean {
     return Number.isNaN(observed) || Math.abs(observed - start) <= 3;
   }
   if (!listed.error) return false;
-  const inspected = spawnSync(tablePython, ["-B", PROCESS_TABLE, "info", String(pid)], { encoding: "utf8" });
+  const inspected = spawnSync(systemPython, ["-B", PROCESS_TABLE, "info", String(pid)], {
+    encoding: "utf8",
+    env: endpointEnvironment(),
+  });
   if (inspected.error || inspected.status !== 0) return true;
   const fields = String(inspected.stdout ?? "")
     .trim()
@@ -939,7 +974,6 @@ export function launchctlAnswer(code: number | null, signal: string | null): boo
 }
 
 const START_SUPERVISOR = join(ROOT, "endpoint", "core", "start_supervisor.py");
-const supervisorPython = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
 const endpointArgs = () => [
   python(),
   ENDPOINT,
@@ -1018,7 +1052,7 @@ function serviceLoaded(deadline: number): Promise<boolean | string> {
     };
     let child: ChildProcess;
     try {
-      child = spawn(env("LAUNCHCTL") ?? "launchctl", ["print", `gui/${process.getuid?.() ?? 0}/${SERVICE_LABEL}`], {
+      child = spawn(launchctl(), ["print", `gui/${process.getuid?.() ?? 0}/${SERVICE_LABEL}`], {
         stdio: "ignore",
       });
     } catch (error: any) {
@@ -1053,7 +1087,7 @@ async function serviceHere(deadline: number): Promise<{ unchecked: string | null
   if (loaded === false) return null;
   if (service.port !== PORT)
     throw new Error(
-      `${PACKAGE}'s service uses port ${service.port}. Set ${ENV}_PORT to that port or rerun script/setup --service.`,
+      `${PACKAGE}'s service uses port ${service.port}. Set ${ENV}_PORT to that port or rerun ${SETUP} --service.`,
     );
   return { unchecked: loaded === true ? null : loaded };
 }
@@ -1106,8 +1140,8 @@ async function waitForService(
   }
   throw new Error(
     unchecked === null
-      ? `${PACKAGE}'s service did not answer with this package's code (${silent}). Check it with script/setup --check.`
-      : `${PACKAGE}'s service did not answer with this package's code (${silent}), and whether launchd has it loaded could not be checked: ${unchecked}. Check it with script/setup --check.`,
+      ? `${PACKAGE}'s service did not answer with this package's code (${silent}). Check it with ${SETUP} --check.`
+      : `${PACKAGE}'s service did not answer with this package's code (${silent}), and whether launchd has it loaded could not be checked: ${unchecked}. Check it with ${SETUP} --check.`,
   );
 }
 
@@ -1304,11 +1338,11 @@ async function attemptStart(
     if (desktop) {
       const label = `${GUI_START_LABEL}.${randomBytes(8).toString("hex")}`;
       const folder = join(STATE_DIR, label);
-      const launchctl = env("LAUNCHCTL") ?? "/bin/launchctl";
-      const task = [launchctl.includes("/") ? resolve(launchctl) : launchctl, `${domain}/${label}`, folder];
+      const program = launchctl();
+      const task = [program.includes("/") ? resolve(program) : program, `${domain}/${label}`, folder];
       try {
         const plist = await guiJobPlist(
-          [supervisorPython, "-B", START_SUPERVISOR, "--desktop-job", ...task, ...parameters],
+          [systemPython, "-B", START_SUPERVISOR, "--desktop-job", ...task, ...parameters],
           label,
           deadline,
         );
@@ -1322,7 +1356,7 @@ async function attemptStart(
     const out = openSync(join(STATE_DIR, "endpoint.log"), "a", 0o600);
     let child: ChildProcess;
     try {
-      child = spawn(supervisorPython, ["-B", "-u", START_SUPERVISOR, ...parameters], {
+      child = spawn(systemPython, ["-B", "-u", START_SUPERVISOR, ...parameters], {
         detached: true,
         stdio: ["pipe", "pipe", out],
         env: endpointEnvironment(),

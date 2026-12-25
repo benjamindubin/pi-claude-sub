@@ -106,7 +106,7 @@ PROJECT_FD_ENV = "PI_BRIDGE_CLAUDE_PROJECT_FD"
 PROJECT_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # Claude Code resolves these aliases to the newest model of each line.
 ALIASES = ("fable", "opus", "sonnet", "haiku")
-# The Node the worker runs on: a fixed Homebrew path first, so a minimal PATH still finds it.
+# Where the worker's Node is looked for when PATH has none, as in a job with a minimal PATH.
 NODE_CANDIDATES = ("/opt/homebrew/bin/node", "/usr/local/bin/node")
 WORKER = HERE / "claude_sdk_worker.mjs"
 # Where Node finds the SDK: in this package's own node_modules (a clone) or in one above it (an install from npm).
@@ -150,6 +150,13 @@ CLAUDE_ENV = f"{provider_core.ENV_PREFIX}_CLAUDE"
 VERSION_SECONDS = 15.0
 
 
+def program_on_path(name: str) -> str | None:
+    """The program an absolute entry of PATH holds. A relative or an empty entry names the folder that Pi is opened in,
+    and that folder must not choose a program."""
+    folders = [folder for folder in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(folder)]
+    return shutil.which(name, path=os.pathsep.join(folders)) if folders else None
+
+
 def find_claude() -> Path:
     """The installed Claude Code: `<ENV_PREFIX>_CLAUDE`, else `claude` on PATH, then `~/.local/bin/claude`. A
     configured path that is not an absolute executable file, including an empty one, is an error, never a reason to run
@@ -166,7 +173,7 @@ def find_claude() -> Path:
             " unset it to use the claude on PATH",
         )
     home = Path.home()
-    candidates = [shutil.which("claude"), str(home / ".local/bin/claude")]
+    candidates = [program_on_path("claude"), str(home / ".local/bin/claude")]
     for candidate in candidates:
         if candidate and os.path.isabs(candidate) and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return Path(candidate)
@@ -711,13 +718,13 @@ def read_probe(proc: subprocess.Popen[bytes], options: dict[str, Any], what: str
 
 
 def node_executable() -> Path:
-    """The absolute Node the worker runs on."""
+    """The absolute Node the worker runs on: the one on PATH, whose version setup checked, before the fixed places."""
+    found = program_on_path("node")
+    if found:
+        return Path(found)
     for candidate in NODE_CANDIDATES:
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return Path(candidate)
-    found = shutil.which("node")
-    if found and os.path.isabs(found):
-        return Path(found)
     raise ProviderError(
         MISSING,
         "api_error",
@@ -1369,7 +1376,8 @@ def read_overage() -> tuple[bool, float] | None:
 
 
 # The used-up plan limits that make requests run on usage credits, for the endpoint's paid-credits stop
-# (Connector.paid_use): one record for the account that ran out. Each limit has its `key`, the model family it covers
+# (Connector.paid_use): one record for the account that ran out, None when it could
+# not be read. Each limit has its `key`, the model family it covers
 # (None for every model), its name, when it resets, and when it was `seen`. A turn's report that it ran on credits adds
 # its limit. A usage reading settles the limits it gives a figure for, so a plan that was reset early or upgraded is not
 # held to an old report. `read` is when the latest reading applied here began.
@@ -1482,12 +1490,15 @@ def is_time(value: Any) -> bool:
 
 
 def saved_paid_use(account: str | None) -> dict[str, Any]:
-    """The saved record of `account`'s used-up limits; an empty one when there is none."""
+    """The saved record of `account`'s used-up limits; an empty one when there is none. While the account is unknown,
+    now or when the limits were saved, they count, so that no request runs on credits unasked."""
     try:
         record = json.loads((provider_core.state_dir() / PAID_USE_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return record if account is not None and isinstance(record, dict) and record.get("account") == account else {}
+    if not isinstance(record, dict):
+        return {}
+    return record if account is None or record.get("account") in (None, account) else {}
 
 
 def saved_spent(account: str | None, now: float) -> list[dict[str, Any]]:
@@ -1504,7 +1515,7 @@ def saved_spent(account: str | None, now: float) -> list[dict[str, Any]]:
     ]
 
 
-def save_spent(account: str, spent: list[dict[str, Any]], read: Any) -> None:
+def save_spent(account: str | None, spent: list[dict[str, Any]], read: Any) -> None:
     folder = provider_core.state_dir()
     temporary = None
     try:
@@ -1540,8 +1551,6 @@ def paid_use_lock() -> Iterator[None]:
 def note_spent(limit: dict[str, Any]) -> None:
     """Save a used-up limit a turn reported, in place of an earlier report of the same limit."""
     account = current_account()
-    if account is None:
-        return
     with paid_use_lock():
         kept = [row for row in saved_spent(account, time.time()) if row["key"] != limit["key"]]
         save_spent(account, [*kept, limit], saved_paid_use(account).get("read"))
@@ -1678,10 +1687,11 @@ class ClaudeConnector(Connector):
     def note_paid_use(answer: dict[str, Any], before: str | None, began: float) -> None:
         """Settle the saved used-up limits by a usage probe that began at `began`, under the same conditions as
         note_overage: not for a read-only reading, and only when `before`, the account when the probe began, is still
-        signed in. A probe that began before the latest one applied here changes nothing."""
+        signed in. A reading while the account cannot be read counts too: it is of the account that answers now. A
+        probe that began before the latest one applied here changes nothing."""
         if os.environ.get(f"{provider_core.ENV_PREFIX}_USAGE_READ_ONLY") == "1":
             return
-        if before is None or before != current_account() or not answer.get("rate_limits_available"):
+        if before != current_account() or not answer.get("rate_limits_available"):
             return
         with paid_use_lock():
             read = saved_paid_use(before).get("read")
