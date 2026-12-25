@@ -1,6 +1,6 @@
 // Controlled starts on one port: a listening endpoint can still be starting, and another state folder is not ours.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
@@ -28,6 +28,23 @@ async function freePort() {
       server.close(() => resolve(typeof address === "object" && address ? address.port : 0));
     });
   });
+}
+
+/** Which processes listen on a port, with their command lines, for a failure to name. @param {number} port */
+function portHolder(port) {
+  const tools = [
+    { command: "lsof", args: ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"], pid: /^p(\d+)$/gm },
+    { command: "ss", args: ["-Hltnp", `sport = :${port}`], pid: /pid=(\d+)/g },
+  ];
+  for (const { command, args, pid } of tools) {
+    const listed = spawnSync(command, args, { encoding: "utf8" });
+    if (listed.error) continue;
+    const pids = [...new Set([...listed.stdout.matchAll(pid)].map((match) => match[1]))];
+    if (!pids.length) return `${command} names no process that listens on port ${port}`;
+    const processes = spawnSync("ps", ["-o", "pid=,ppid=,args=", "-p", pids.join(",")], { encoding: "utf8" });
+    return `port ${port} is held by (pid, parent, command): ${processes.stdout?.trim() || pids.join(", ")}`;
+  }
+  return `neither lsof nor ss is installed, so the process that listens on port ${port} is unknown`;
 }
 
 /** Wait for a condition, not a particular start time. @param {string} path @param {AbortSignal} signal */
@@ -113,8 +130,7 @@ exec python3 "${program}" serve --port "$${ENV}_PORT" --fixture "${fixture}" \\
   );
 }
 
-test("a port bound by a starting endpoint is not classified before it can answer", async () => {
-  const port = await freePort();
+test("a port bound by a starting endpoint is not classified before it can answer", async (t) => {
   const a = join(home, "winner", "state");
   const b = join(home, "loser", "state");
   mkdirSync(dirname(a), { recursive: true });
@@ -165,6 +181,8 @@ raise SystemExit(core.main(sys.argv[1:], [fake_endpoint.connector_from_env()]))
   await new Promise((resolve) => control.listen(0, "127.0.0.1", () => resolve(undefined)));
   const address = control.address();
   assert.ok(address && typeof address === "object");
+  // Chosen only now: a free port is released again, and the control server could be given the same one.
+  const port = await freePort();
   const waits = new AbortController();
   const first = start(port, a, firstPython);
   const second = start(port, b, secondPython, {
@@ -209,6 +227,9 @@ raise SystemExit(core.main(sys.argv[1:], [fake_endpoint.connector_from_env()]))
     assert.equal(status.state_dir, a);
     assert.equal(status.draining, false);
     assert.equal(processState(Number(readFileSync(pidB, "utf8").trim())), "");
+  } catch (error) {
+    t.diagnostic(`this test is process ${process.pid}; ${portHolder(port)}`);
+    throw error;
   } finally {
     waits.abort();
     writeFileSync(release, "");
@@ -221,6 +242,19 @@ raise SystemExit(core.main(sys.argv[1:], [fake_endpoint.connector_from_env()]))
     runners.splice(0);
     endpoints.splice(0);
   }
+});
+
+test("a failure names the process that listens on the port", async (t) => {
+  const server = createServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(undefined)));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const holder = portHolder(address.port);
+  await new Promise((resolve) => server.close(resolve));
+  if (holder.startsWith("neither")) return t.skip(holder);
+  assert.match(holder, new RegExp(`: ${process.pid} +${process.ppid} .*node`));
+  // Another test may take the released port at once, so only this process is known not to hold it.
+  assert.doesNotMatch(portHolder(address.port), new RegExp(`: ${process.pid} `));
 });
 
 test("a start ends its process group even when its launcher exits first", async () => {
