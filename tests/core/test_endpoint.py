@@ -359,27 +359,45 @@ class OpenFilesTest(unittest.TestCase):
         self.assertEqual(open_now, 30, "the conversations are open at the same time")
         self.assertNotIn("Too many open files", log)
 
-    def test_a_system_that_refuses_the_most_it_names_gives_the_next_best(self) -> None:
+    def test_the_endpoint_takes_what_the_system_allows_but_always_a_finite_number(self) -> None:
         sys.path.insert(0, str(ROOT / "endpoint" / "core"))
         import provider_core  # noqa: PLC0415
 
-        unlimited = resource.RLIM_INFINITY
-        for refused, begins, result, tries in (
-            ({unlimited}, 256, "10240", [unlimited, 10240]),
-            ({unlimited, 10240}, 256, "256", [unlimited, 10240]),
-            ({unlimited}, 65536, "65536", [unlimited]),
-            (set(), unlimited, "unlimited", []),
+        endless, finite, huge = resource.RLIM_INFINITY, 1048575, 1073741816
+        for begins, most, refused, result, tries in (
+            (256, endless, set(), "1048575", [finite]),
+            (256, huge, set(), "1048575", [finite]),
+            (256, 4096, set(), "4096", [4096]),
+            (4096, 4096, set(), "4096", []),
+            # What it starts with is finite only after a step down.
+            (endless, endless, set(), "1048575", [finite]),
+            (huge, huge, set(), "1048575", [finite]),
+            # The system refuses.
+            (256, endless, {finite}, "10240", [finite, 10240]),
+            (256, endless, {finite, 10240}, "256", [finite, 10240]),
+            (65536, endless, {finite}, "65536", [finite]),
+            (endless, endless, {finite}, "10240", [finite, 10240]),
         ):
-            asked: list[int] = []
+            asked: list[tuple[int, int]] = []
 
-            def set_limit(_which: int, limits: tuple[int, int], no: set[int] = refused, to: list[int] = asked) -> None:
-                to.append(limits[0])
+            def set_limit(_which: int, limits: tuple[int, int], no: set[int] = refused, to: Any = asked) -> None:
+                to.append(limits)
                 if limits[0] in no:
                     raise ValueError("invalid argument")
 
-            limits = mock.patch.object(resource, "getrlimit", return_value=(begins, unlimited))
+            limits = mock.patch.object(resource, "getrlimit", return_value=(begins, most))
             with limits, mock.patch.object(resource, "setrlimit", set_limit):
-                self.assertEqual((provider_core.allow_open_files(), asked), (result, tries))
+                given = provider_core.allow_open_files()
+            # The hard limit stays as it is.
+            self.assertEqual((given, asked), (result, [(wanted, most) for wanted in tries]), (begins, most, refused))
+
+    def test_a_program_that_the_endpoint_starts_gets_a_finite_number_of_files(self) -> None:
+        # Some programs close all files up to their limit as they start. Without an end they fail or never finish.
+        for begins in (256, "$(ulimit -H -n)"):
+            with self.subTest(begins=begins), Endpoint(open_files=begins) as endpoint:
+                files = endpoint.messages([user("CMD:FILES")]).text
+                self.assertRegex(files, r"^\d+$")
+                self.assertTrue(256 < int(files) <= 1048575, files)
 
     def test_without_a_free_file_the_refusal_says_so_and_what_to_do(self) -> None:
         with Endpoint(open_files=64, most_files=64) as endpoint:

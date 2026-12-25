@@ -96,11 +96,11 @@ class Endpoint:
         state: str | Path = "state",
         sessions: str = "s",
         socket_root: Path | None = None,
-        open_files: int | None = None,
+        open_files: int | str | None = None,
         most_files: int | None = None,
     ) -> None:
         # How many files the endpoint may open when it starts, as the system or launchd hands it on, and the most that
-        # it may allow itself.
+        # it may allow itself. A text is what the shell makes of it, such as the hard limit.
         self.open_files = open_files
         self.most_files = most_files
         # The folder is removed only after the endpoint has exited (stop), also when it fails to start.
@@ -153,7 +153,7 @@ class Endpoint:
         if service:
             argv.append("--service")
         if self.open_files is not None:
-            limits = f"ulimit -S -n {self.open_files}"
+            limits = f'ulimit -S -n "{self.open_files}"'
             if self.most_files is not None:
                 limits += f" && ulimit -H -n {self.most_files}"
             argv = ["/bin/sh", "-c", f'{limits} && exec "$@"', "sh", *argv]

@@ -184,7 +184,7 @@ When the old endpoint is still finishing open turns after those 10 seconds, and 
 
 Each endpoint creates a random instance id at startup and reports it on `/status`. Pi and setup put that id in the path of each drain, hold, conversation-control and Pi model request. An endpoint rejects a request naming another instance before acting. Direct Anthropic-format clients can still send unmarked requests to `/v1/messages`. The endpoint cannot tell when such a client is done, so it closes their conversations after 30 minutes without a request.
 
-Each open conversation holds a few files. At its start, the endpoint lets itself open as many as the system allows, and its log names that number.
+Each open conversation holds a few files. At its start, the endpoint lets itself open as many as the system allows, up to 1,048,575, and its log names that number. The programs that the endpoint starts inherit it, and some of them fail or never finish when the number has no end.
 
 Setup reads the endpoint again before a marked drain. After the old instance confirms its drain, setup can finish if the replacement already runs the intended code and options. It sends the replacement no drain or mark. If another endpoint takes over or the old instance does not confirm its drain, setup stops. During uninstall it keeps the state folder, though earlier uninstall steps may have completed.
 

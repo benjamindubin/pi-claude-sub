@@ -4451,14 +4451,21 @@ def ps_fields(pid: int, columns: str) -> list[str] | None:
     return out.stdout.split()
 
 
+# The endpoint takes no more files than this, because every program it starts inherits the number. A program that
+# closes all files up to its limit fails or never finishes when that has no end. Node picks the same number for
+# "unlimited", and macOS allows one process fewer anyway (kern.maxfilesperproc).
+MOST_OPEN_FILES = 1048575
+
+
 def allow_open_files() -> str:
-    """Let this process open as many files as the system allows it, and return that number for the start line. Each open
-    conversation holds a few files. macOS lets a process that launchd starts open 256 at first, which some 60
-    conversations use up, and the endpoint then refuses every new one."""
+    """Let this process open as many files as the system allows it, up to MOST_OPEN_FILES, and return that number for
+    the start line. Each open conversation holds a few files. macOS lets a process that launchd starts open 256 at
+    first, which some 60 conversations use up, and the endpoint then refuses every new one."""
     allowed, most = resource.getrlimit(resource.RLIMIT_NOFILE)
-    # macOS documents that it can refuse "unlimited" here, and takes 10,240 (OPEN_MAX) then.
-    for wanted in (most, 10240):
-        if allowed in (wanted, resource.RLIM_INFINITY) or 0 <= wanted < allowed:
+    too_many = allowed == resource.RLIM_INFINITY or allowed > MOST_OPEN_FILES
+    # macOS documents 10,240 (OPEN_MAX) as the most that it surely takes.
+    for wanted in (MOST_OPEN_FILES if most == resource.RLIM_INFINITY else min(most, MOST_OPEN_FILES), 10240):
+        if wanted <= allowed and not too_many:
             break
         try:
             resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, most))
