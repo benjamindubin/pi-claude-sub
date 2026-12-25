@@ -12,6 +12,7 @@ A turn's command is the last `CMD:` in its prompt:
   CMD:ECHO              text `ECHO`, two model requests' usage, then the end of the turn
   CMD:TOOL NAME JSON    call Pi's tool NAME with arguments JSON, then text `GOT:<result text>` and the end
   CMD:TOOLS N           call `read` N times at once, then text `GOT:<n results>` and the end
+  CMD:FILES             text that is how many files this program may open, then the end
   CMD:SLOW              wait 30 s, then end; meanwhile the process can be canceled
   CMD:DIE               exit 3 without ending the turn
   CMD:SAY JSON          text that is the JSON string JSON, then the end
@@ -35,6 +36,7 @@ import itertools
 import json
 import os
 import re
+import resource
 import subprocess
 import sys
 import threading
@@ -123,6 +125,12 @@ def say(rest: str) -> bool:
     return False
 
 
+def files(_rest: str) -> bool:
+    limit = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    emit({"type": "text", "text": "unlimited" if limit == resource.RLIM_INFINITY else str(limit)})
+    return False
+
+
 # Commands that need no MCP server: each returns whether it has ended the turn itself.
 def no_model(_rest: str) -> bool:
     emit(
@@ -200,6 +208,7 @@ SIMPLE = {
     "RETRY": retry,
     "FAIL": fail,
     "SAY": say,
+    "FILES": files,
     "NOMODEL": no_model,
     "STDERR": complain,
     "FAILWITH": fail_with,
