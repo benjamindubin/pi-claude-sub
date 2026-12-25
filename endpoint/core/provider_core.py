@@ -4810,6 +4810,8 @@ class Provider:
         self.lock = threading.Lock()
         # Folders of ended sessions that are still to be deleted.
         self.unremoved: list[Path] = []
+        # Held while they are deleted: the cleanup pass and stop() can both be at it.
+        self.removing = threading.Lock()
         # Read now, because without a free file it could not be read when it is needed.
         self.too_many_open_files = message("tooManyOpenFiles").format(package=CONFIG["package"])
         self.stopping = threading.Event()
@@ -5822,10 +5824,11 @@ class Provider:
 
     def remove_leftovers(self) -> None:
         """Delete the folders of ended sessions that could not be deleted then, such as when no file was free."""
-        for folder in list(self.unremoved):
-            shutil.rmtree(folder, ignore_errors=True)
-            if not os.path.lexists(folder):
-                self.unremoved.remove(folder)
+        with self.removing:
+            for folder in list(self.unremoved):
+                shutil.rmtree(folder, ignore_errors=True)
+                if not os.path.lexists(folder):
+                    self.unremoved.remove(folder)
 
     def reap_forever(self) -> None:
         while not self.stopping.wait(0.5):
@@ -5847,6 +5850,8 @@ class Provider:
             if not session.cleaned.is_set():
                 problems.append(f"{session.id} [{session.dir}]: cleanup not finished after {CLOSE_WAIT_SECONDS:g} s")
             problems.extend(f"{session.id} [{session.dir}]: {e}" for e in session.cleanup_errors)
+        # No cleanup pass follows, and the closed sessions have given their files back.
+        self.remove_leftovers()
         with self.responding:
             drained = self.responding.wait_for(
                 lambda: self.responses == 0,

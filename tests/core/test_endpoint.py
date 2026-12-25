@@ -397,7 +397,7 @@ class OpenFilesTest(unittest.TestCase):
         folder, sockets = root / "bcp-left", root / "bcs-left"
         folder.mkdir()
         sockets.mkdir()
-        provider: Any = SimpleNamespace(unremoved=[])
+        provider: Any = SimpleNamespace(unremoved=[], removing=threading.Lock())
         session: Any = SimpleNamespace(lock=threading.RLock(), dir=folder, socket_dir=sockets, provider=provider)
         # Deleting a folder needs a free file, so it fails while the endpoint has none.
         with mock.patch.object(shutil, "rmtree"), self.assertRaises(OSError):
@@ -406,6 +406,22 @@ class OpenFilesTest(unittest.TestCase):
         provider_core.Provider.remove_leftovers(provider)
         self.assertEqual(list(root.iterdir()), [])
         self.assertEqual(provider.unremoved, [])
+
+    def test_a_folder_left_by_the_last_conversations_is_deleted_as_the_endpoint_stops(self) -> None:
+        sys.path.insert(0, str(ROOT / "endpoint" / "core"))
+        import provider_core  # noqa: PLC0415
+
+        folder = temp_folder(self, "bc-stop-") / "bcp-left"
+        folder.mkdir()
+        provider: Any = object.__new__(provider_core.Provider)
+        provider.stopping, provider.lock, provider.removing = threading.Event(), threading.RLock(), threading.Lock()
+        provider.responding, provider.responses, provider.unremoved = threading.Condition(), 0, []
+        # The close at the stop is what could not delete the folder, so no cleanup pass follows it.
+        session: Any = SimpleNamespace(id="s", dir=folder, cleaned=threading.Event(), cleanup_errors=[])
+        session.close = lambda *_args, **_kwargs: (provider.unremoved.append(folder), session.cleaned.set())
+        provider.sessions = {"s": session}
+        self.assertEqual(provider.stop(), [])
+        self.assertFalse(folder.exists())
 
 
 class SlowStatusEvidenceTest(unittest.TestCase):
