@@ -13,6 +13,7 @@ import json
 import os
 import pwd
 import re
+import resource
 import shutil
 import signal
 import socket
@@ -25,6 +26,7 @@ import types
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -343,6 +345,67 @@ class ErrorTextTest(unittest.TestCase):
         whole = "The CLI failed: overloaded. " + " ".join(f"word{i}" for i in range(400)) + " END-OF-DETAIL"
         self.assertTrue(whole.startswith(error[:-1] + " "), "cut at a word boundary")
         self.assertIn("END-OF-DETAIL", log)
+
+
+class OpenFilesTest(unittest.TestCase):
+    """Each open conversation holds a few files. macOS lets a process that launchd starts open 256 at first."""
+
+    def test_many_open_conversations_are_served_where_the_system_starts_with_few_files(self) -> None:
+        with Endpoint(open_files=64) as endpoint:
+            replies = [endpoint.messages([user(f"CMD:ECHO {number}")]) for number in range(30)]
+            open_now = len(endpoint.status()["sessions"])
+            log = (endpoint.root / "endpoint.log").read_text()
+        self.assertEqual([reply.error for reply in replies if reply.status != 200 or reply.error], [])
+        self.assertEqual(open_now, 30, "the conversations are open at the same time")
+        self.assertNotIn("Too many open files", log)
+
+    def test_a_system_that_refuses_the_most_it_names_gives_the_next_best(self) -> None:
+        sys.path.insert(0, str(ROOT / "endpoint" / "core"))
+        import provider_core  # noqa: PLC0415
+
+        unlimited = resource.RLIM_INFINITY
+        for refused, begins, result, tries in (
+            ({unlimited}, 256, "10240", [unlimited, 10240]),
+            ({unlimited, 10240}, 256, "256", [unlimited, 10240]),
+            ({unlimited}, 65536, "65536", [unlimited]),
+            (set(), unlimited, "unlimited", []),
+        ):
+            asked: list[int] = []
+
+            def set_limit(_which: int, limits: tuple[int, int], no: set[int] = refused, to: list[int] = asked) -> None:
+                to.append(limits[0])
+                if limits[0] in no:
+                    raise ValueError("invalid argument")
+
+            limits = mock.patch.object(resource, "getrlimit", return_value=(begins, unlimited))
+            with limits, mock.patch.object(resource, "setrlimit", set_limit):
+                self.assertEqual((provider_core.allow_open_files(), asked), (result, tries))
+
+    def test_without_a_free_file_the_refusal_says_so_and_what_to_do(self) -> None:
+        with Endpoint(open_files=64, most_files=64) as endpoint:
+            replies = [endpoint.messages([user(f"CMD:ECHO {number}")]) for number in range(30)]
+        refused = {reply.error for reply in replies if reply.error}
+        text = json.loads((ROOT / "messages.json").read_text(encoding="utf-8"))["tooManyOpenFiles"]
+        text = text.format(package=json.loads((ROOT / "bridge.json").read_text(encoding="utf-8"))["package"])
+        self.assertEqual(refused, {text})
+
+    def test_a_folder_that_could_not_be_deleted_is_deleted_later(self) -> None:
+        sys.path.insert(0, str(ROOT / "endpoint" / "core"))
+        import provider_core  # noqa: PLC0415
+
+        root = temp_folder(self, "bc-later-")
+        folder, sockets = root / "bcp-left", root / "bcs-left"
+        folder.mkdir()
+        sockets.mkdir()
+        provider: Any = SimpleNamespace(unremoved=[])
+        session: Any = SimpleNamespace(lock=threading.RLock(), dir=folder, socket_dir=sockets, provider=provider)
+        # Deleting a folder needs a free file, so it fails while the endpoint has none.
+        with mock.patch.object(shutil, "rmtree"), self.assertRaises(OSError):
+            provider_core.Session._remove_folder(session)
+        self.assertEqual(provider.unremoved, [folder, sockets])
+        provider_core.Provider.remove_leftovers(provider)
+        self.assertEqual(list(root.iterdir()), [])
+        self.assertEqual(provider.unremoved, [])
 
 
 class SlowStatusEvidenceTest(unittest.TestCase):

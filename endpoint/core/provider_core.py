@@ -170,6 +170,7 @@ import os
 import pwd
 import queue
 import re
+import resource
 import secrets
 import select
 import shutil
@@ -4318,13 +4319,14 @@ class Session:
 
     def _remove_folder(self) -> None:
         with self.lock:
-            folders = (self.dir, self.socket_dir)
+            folders = [folder for folder in (self.dir, self.socket_dir) if folder is not None]
         for folder in folders:
-            if folder is None:
-                continue
             shutil.rmtree(folder, ignore_errors=True)
-            if os.path.lexists(folder):
-                raise OSError(f"{folder} was not removed")
+        left = [folder for folder in folders if os.path.lexists(folder)]
+        if left:
+            # The cleanup pass tries again (remove_leftovers).
+            self.provider.unremoved.extend(left)
+            raise OSError(f"{', '.join(map(str, left))} not removed")
 
     def _record_identity(self, quiet: bool = False) -> None:
         """The served model and whether every served model is the expected identity.
@@ -4447,6 +4449,24 @@ def ps_fields(pid: int, columns: str) -> list[str] | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout.split()
+
+
+def allow_open_files() -> str:
+    """Let this process open as many files as the system allows it, and return that number for the start line. Each open
+    conversation holds a few files. macOS lets a process that launchd starts open 256 at first, which some 60
+    conversations use up, and the endpoint then refuses every new one."""
+    allowed, most = resource.getrlimit(resource.RLIMIT_NOFILE)
+    # macOS documents that it can refuse "unlimited" here, and takes 10,240 (OPEN_MAX) then.
+    for wanted in (most, 10240):
+        if allowed in (wanted, resource.RLIM_INFINITY) or 0 <= wanted < allowed:
+            break
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, most))
+        except (OSError, ValueError):
+            continue
+        allowed = wanted
+        break
+    return "unlimited" if allowed == resource.RLIM_INFINITY else str(allowed)
 
 
 def scheduling_priority() -> str:
@@ -4788,6 +4808,10 @@ class Provider:
         # conversation -> the highest generation Pi canceled (bounded, oldest dropped first)
         self.canceled: dict[str, Any] = {}
         self.lock = threading.Lock()
+        # Folders of ended sessions that are still to be deleted.
+        self.unremoved: list[Path] = []
+        # Read now, because without a free file it could not be read when it is needed.
+        self.too_many_open_files = message("tooManyOpenFiles").format(package=CONFIG["package"])
         self.stopping = threading.Event()
         # Set when a newer extension asks this endpoint to make way: it starts no session and exits once idle.
         self.draining = threading.Event()
@@ -5214,6 +5238,9 @@ class Provider:
             raise
         except Exception as exc:
             session.close("error", f"{type(exc).__name__}: {exc}")
+            if isinstance(exc, OSError) and exc.errno in (errno.EMFILE, errno.ENFILE):
+                log(f"{session.id}: {connector.label} did not start: {exc}")
+                raise ProviderError(500, "api_error", self.too_many_open_files) from exc
             raise ProviderError(500, "api_error", f"{connector.label} did not start: {exc}") from exc
         if conversation is not None:
             # The conversation's earlier sessions are superseded by this one: its model,
@@ -5793,9 +5820,17 @@ class Provider:
                     "reaped", f"no request for {int(idle)} s", only_if_waiting=True, idle_before=now - self.idle_timeout
                 )
 
+    def remove_leftovers(self) -> None:
+        """Delete the folders of ended sessions that could not be deleted then, such as when no file was free."""
+        for folder in list(self.unremoved):
+            shutil.rmtree(folder, ignore_errors=True)
+            if not os.path.lexists(folder):
+                self.unremoved.remove(folder)
+
     def reap_forever(self) -> None:
         while not self.stopping.wait(0.5):
             self.reap_once()
+            self.remove_leftovers()
 
     def stop(self) -> list[Any]:
         """Finish cleanup, including closes already running, and drain cancel responses.
@@ -6821,6 +6856,7 @@ def serve(args: argparse.Namespace, connectors: list[Any]) -> int:
     if removed_sockets:
         noun = "folder" if removed_sockets == 1 else "folders"
         log(f"removed {removed_sockets} orphaned socket {noun} under {socket_root}")
+    open_files = allow_open_files()
     provider = Provider(
         folder,
         Path(args.session_root),
@@ -6879,7 +6915,7 @@ def serve(args: argparse.Namespace, connectors: list[Any]) -> int:
     log(
         f"listening on {HOST}:{port} ({'fixture' if fixture else 'subscription'}),"
         f" providers {[c.provider_id for c in connectors]},"
-        f" idle timeout {provider.idle_timeout} s, scheduling priority {scheduling_priority()}"
+        f" idle timeout {provider.idle_timeout} s, open files {open_files}, scheduling priority {scheduling_priority()}"
     )
     status = 0
     fixture_path = Path(args.fixture) if fixture else None
