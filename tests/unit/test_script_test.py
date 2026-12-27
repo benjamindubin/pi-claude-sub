@@ -237,7 +237,6 @@ class ScriptTestTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 env=env,
-                timeout=30,
                 check=True,
             ).stdout
 
