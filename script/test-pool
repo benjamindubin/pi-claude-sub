@@ -54,6 +54,8 @@ MESSAGES: Dict[str, str] = {
     "test_pool_not_added": "Some files are new or deleted and not added to Git yet. Run git add first, and this run also counts after the commit.",
     "test_pool_job_ok": "ok   {seconds}s {name}",
     "test_pool_job_skipped_check": "     {name}: {line}",
+    "test_pool_skipped_test": "skipped test: {test} ({reason})",
+    "test_pool_skipped_no_reason": "no reason given",
     "test_pool_job_fail": "FAIL {seconds}s {name} ({outcome})",
     "test_pool_job_output_header": "=== {name} failed ({outcome}) in {seconds}s ===",
     "test_pool_leftovers_files": "Temporary files left by {name} ({outcome}): {files}",
@@ -173,6 +175,8 @@ sys.argv = ["python -m unittest", "-v", sys.argv[2]]
 result = unittest.main(module=None, argv=sys.argv, testLoader=Once(), exit=False).result
 for key, count in repeats.items():
     print("test-pool-repeat " + json.dumps([*key, count]), file=sys.stderr)
+for skipped, reason in result.skipped:
+    print("test-pool-skip " + json.dumps([skipped.id(), str(reason)]), file=sys.stderr)
 if not result.wasSuccessful():
     sys.exit(1)
 if result.testsRun == 0 and not result.skipped and not repeats and sys.version_info >= (3, 12):
@@ -198,6 +202,35 @@ def write_out(line: str) -> None:
 
 # Lines a passing job prints when it skipped a checker that is not installed, so a green run still shows them.
 _SKIPPED_CHECK_RE = re.compile(r"^(?:check: )?skipped: ", re.IGNORECASE)
+
+# What names a skipped test: node's spec output, a line from UNITTEST_ONCE, and the line of a pool inside this one.
+_NODE_SKIP_RE = re.compile(r"^\s*﹣ (.+) \(\d+(?:\.\d+)?ms\) # (.*)$")
+_PY_SKIP_RE = re.compile(r"^test-pool-skip (\[.*\])$")
+_POOL_SKIP_RE = re.compile(r"^ {5}(\S.*: skipped test: .+)$")
+
+
+def skipped_tests(kind: str, output: str) -> List[str]:
+    """One line for each test that a job skipped, with the reason it gave."""
+
+    def named(test: str, reason: str) -> str:
+        return fmt(
+            "test_pool_skipped_test", test=test, reason=" ".join(reason.split()) or fmt("test_pool_skipped_no_reason")
+        )
+
+    lines: List[str] = []
+    for line in output.splitlines():
+        node = _NODE_SKIP_RE.match(line) if kind == "node-test" else None
+        py = _PY_SKIP_RE.match(line) if kind == "unittest" else None
+        inner = _POOL_SKIP_RE.match(line) if kind == "command" else None
+        if node:
+            # Node says SKIP in the reason's place when there is none.
+            lines.append(named(node.group(1), "" if node.group(2) == "SKIP" else node.group(2)))
+        elif py:
+            test, reason = json.loads(py.group(1))
+            lines.append(named(test, reason))
+        elif inner:
+            lines.append(inner.group(1))
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -967,10 +1000,24 @@ def resolve_worker_budget(repo_root: str) -> Tuple[int, int]:
     return leased_cores, worker_limit
 
 
-def load_durations_cache(repo_root: str) -> Dict[str, float]:
-    cache_path = os.path.join(repo_root, ".test-cache", "durations.json")
+def duration_files(repo_root: str) -> List[str]:
+    """Where job times are kept: in this checkout, and beside the saved passes for every checkout of the repository on
+    this computer, because a check runs the suite in a new checkout each time."""
+    files = [os.path.join(repo_root, ".test-cache", "durations.json")]
+    folder = records_folder()
+    if folder is None:
+        return files
+    env = {k: v for k, v in os.environ.items() if k not in FORBIDDEN_GIT_ENV}
+    origin = command_output(["git", "-C", repo_root, "config", "remote.origin.url"], env) or ""
+    named = re.search(r"([\w.-]+)[/:]([\w.-]+?)(?:\.git)?/?$", origin, re.ASCII)
+    if named:
+        files.append(os.path.join(folder, "durations", f"{named.group(1)}__{named.group(2)}.json"))
+    return files
+
+
+def read_durations(path: str) -> Dict[str, float]:
     try:
-        with open(cache_path, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if not isinstance(data, dict):
             return {}
@@ -983,23 +1030,21 @@ def load_durations_cache(repo_root: str) -> Dict[str, float]:
         return {}
 
 
-def save_durations_cache(repo_root: str, existing: Dict[str, float], updates: Dict[str, float]) -> None:
+def save_durations(path: str, updates: Dict[str, float]) -> None:
     if not updates:
         return
-    cache_dir = os.path.join(repo_root, ".test-cache")
-    cache_path = os.path.join(cache_dir, "durations.json")
-    tmp_path = os.path.join(cache_dir, f".durations.{os.getpid()}.tmp")
+    folder = os.path.dirname(path)
+    tmp_path = os.path.join(folder, f".durations.{os.getpid()}.tmp")
     try:
-        os.makedirs(cache_dir, exist_ok=True)
-        merged = dict(existing)
-        merged.update(updates)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        merged = {**read_durations(path), **updates}
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             os.write(fd, (json.dumps(merged, indent=2) + "\n").encode("utf-8"))
         finally:
             os.close(fd)
         os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, cache_path)
+        os.replace(tmp_path, path)
     except OSError:
         try:
             os.unlink(tmp_path)
@@ -1824,7 +1869,10 @@ def run_pool() -> int:
     saved_jobs = saved_regular + [j for j in selected_finally if j not in finally_jobs]
     nothing_to_run = bool(saved_jobs) and not regular_jobs and not finally_jobs
     leased_cores, worker_limit = resolve_worker_budget(REPO_ROOT)
-    saved_durations = load_durations_cache(REPO_ROOT)
+    durations = duration_files(REPO_ROOT)
+    saved_durations: Dict[str, float] = {}
+    for path in durations:
+        saved_durations.update(read_durations(path))
 
     # What the run root holds before the pool adds to it, such as folders script/test made.
     run_root_before = set(list_names(run_root))
@@ -1872,6 +1920,9 @@ def run_pool() -> int:
     base_env = dict(os.environ)
     for k in FORBIDDEN_GIT_ENV:
         base_env.pop(k, None)
+    # The marks of a delegated run belong to whoever runs the tests, such as a subagent.
+    for k in [k for k in base_env if k.startswith("PI_DELEGATED_RUN")]:
+        del base_env[k]
     base_env.pop("NODE_TEST_CONTEXT", None)
     # A pool that a job starts saves its own passes only when that job asks it to.
     base_env["TEST_RECORDS_DIR"] = ""
@@ -2089,7 +2140,7 @@ def run_pool() -> int:
         skipped_checks = [line for line in output.splitlines() if _SKIPPED_CHECK_RE.match(line)] if passed else []
         if passed:
             write_out(fmt("test_pool_job_ok", seconds=sec, name=jname))
-            for line in skipped_checks:
+            for line in skipped_checks + skipped_tests(job["kind"], output):
                 write_out(fmt("test_pool_job_skipped_check", name=jname, line=line))
         else:
             write_out(fmt("test_pool_job_fail", seconds=sec, name=jname, outcome=outcome))
@@ -2323,7 +2374,8 @@ def run_pool() -> int:
     # Save passing job durations atomically.
     if stop_signal is None:
         updates = {rec["job"]["name"]: round(rec["elapsed_s"], 2) for rec in ran_list if rec["passed"]}
-        save_durations_cache(REPO_ROOT, saved_durations, updates)
+        for path in durations:
+            save_durations(path, updates)
 
     total_elapsed_s = time.monotonic() - run_start
     totals = {
