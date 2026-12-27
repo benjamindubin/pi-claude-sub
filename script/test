@@ -147,7 +147,10 @@ only=0
 for arg in "$@"; do
   case "$arg" in
     --tests-only) tests_only=1 ;;
-    --installed) installed=1 ;;
+    --installed)
+      installed=1
+      export BRIDGE_TEST_INSTALLED_HOME="$HOME"
+      ;;
     --only) only=1 ;;
   esac
 done

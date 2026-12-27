@@ -224,6 +224,31 @@ class ScriptTestTest(unittest.TestCase):
         self.assertIn("/bin", path.split(":"))
         self.assertEqual(security, "unset")
 
+    def test_the_installed_tests_get_the_callers_home_and_the_other_jobs_keep_their_own(self) -> None:
+        """claude finds no sign-in in the HOME that the pool gives each job, so its sign-in tests would always skip."""
+        jobs = {job["name"]: job for job in self.plan["jobs"]}
+
+        def home(prefix: list[str], **extra: str) -> str:
+            env = {**os.environ, "HOME": "/job-home", **extra}
+            if not extra:
+                env.pop("BRIDGE_TEST_INSTALLED_HOME", None)
+            return subprocess.run(  # nosec B603
+                [str(ROOT / prefix[0]), *prefix[1:], "/bin/sh", "-c", 'printf %s "$HOME"'],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            ).stdout
+
+        python = jobs["installed-py"]["python"]
+        installed = python[: python.index("python3")]
+        self.assertEqual(home(installed, BRIDGE_TEST_INSTALLED_HOME="/caller-home"), "/caller-home")
+        self.assertEqual(home(installed), "/job-home")
+        check = jobs["check"]["command"][:-1]
+        self.assertEqual(home(check, BRIDGE_TEST_INSTALLED_HOME="/caller-home"), "/job-home")
+        script = (ROOT / "script" / "test").read_text(encoding="utf-8")
+        self.assertRegex(script, r'--installed\)\n\s+installed=1\n\s+export BRIDGE_TEST_INSTALLED_HOME="\$HOME"')
+
     def test_the_runs_own_checks_run_after_every_test_and_fail_on_a_guard_call_or_a_socket_leftover(self) -> None:
         last = self.plan["jobs"][-1]
         self.assertEqual(

@@ -303,7 +303,7 @@
         "-B"
       ],
       "sandbox": true,
-      "expect": 200
+      "expect": 201
     },
     {
       "name": "unit-py-host",
@@ -338,6 +338,7 @@
       ],
       "python": [
         "script/test-without-guard",
+        "--installed",
         "python3",
         "-B"
       ],

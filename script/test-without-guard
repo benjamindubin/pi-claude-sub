@@ -7,4 +7,9 @@ if [ -n "${BRIDGE_TEST_GUARD:-}" ]; then
   export PATH
 fi
 unset PI_CLAUDE_SUB_SECURITY
+# Only installed CLI checks need the calling session's home. Never infer a different home from the account database.
+if [ "${1:-}" = --installed ]; then
+  shift
+  export HOME="${BRIDGE_TEST_INSTALLED_HOME:-$HOME}"
+fi
 exec "$@"
