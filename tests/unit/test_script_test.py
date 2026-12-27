@@ -77,10 +77,11 @@ class ScriptTestTest(unittest.TestCase):
                 command = [str(ROOT / "script" / "test"), "--only", job]
                 done = subprocess.run(command, capture_output=True, text=True, env=env, check=False)  # nosec B603
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                # The pool keeps the times of its jobs beside the passes, in a file without a target.
                 saved = {
                     str(path.parents[1].relative_to(folder))
                     for path in folder.rglob("*.json")
-                    if json.loads(path.read_text())["target"] == job
+                    if json.loads(path.read_text()).get("target") == job
                 }
                 self.assertEqual(saved, {saves_in} if saves_in else set(), done.stdout)
 
