@@ -91,7 +91,7 @@ from provider_core import (  # noqa: E402
     merged_usage,
     system_text,
 )
-from usage_files import account_id  # noqa: E402
+from usage_files import account_id, agent_folder, read_object  # noqa: E402
 
 __all__ = ["ClaudeConnector"]
 
@@ -452,6 +452,13 @@ def load_fixture(folder: Path) -> dict[str, Any] | None:
     }
 
 
+def system_certificates() -> bool:
+    """Whether Claude Code also trusts the certificates of the system, its own default. `systemCertificates` set to
+    false in the settings file turns that off. Then it does not search the Keychain at its start, where macOS
+    can leave it waiting for good. Read at each start, so a change needs no restart."""
+    return read_object(agent_folder() / f"{provider_core.PACKAGE}.json").get("systemCertificates") is not False
+
+
 def native_env(launch: dict[str, Any], fixture: bool, *, tool_wait: float) -> dict[str, str]:
     """The worker's and the native's whole environment. The user's own HOME, USER and config folder keep
     Claude Code's login. Loopback fixtures have a separate HOME. From the caller's environment only LANG
@@ -491,6 +498,7 @@ def native_env(launch: dict[str, Any], fixture: bool, *, tool_wait: float) -> di
         "MCP_TOOL_TIMEOUT": str(int((tool_wait + 120) * 1000)),
         # The worker checks the account before the first message, except in fixture mode.
         "PI_BRIDGE_ACCOUNT_CHECK": "0" if fixture else "1",
+        **({} if system_certificates() else {"CLAUDE_CODE_CERT_STORE": "bundled"}),
         **launch["env"],
     }
 

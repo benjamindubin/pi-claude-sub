@@ -770,6 +770,24 @@ class EnvironmentTest(unittest.TestCase):
         self.assertGreaterEqual(int(env["MCP_TIMEOUT"]), 30_000)
         self.assertEqual(env["PI_BRIDGE_ACCOUNT_CHECK"], "1")
 
+    def test_the_native_reads_the_systems_certificates_unless_the_settings_file_says_false(self) -> None:
+        folder = temp_folder(self, "certificates-")
+        caller = {"PI_CODING_AGENT_DIR": str(folder), "CLAUDE_CODE_CERT_STORE": "system"}
+        with mock.patch.dict(os.environ, caller):
+            settings = folder / f"{provider_core.PACKAGE}.json"
+            for saved, store in (
+                (None, None),
+                ({"docsTrim": True}, None),
+                ({"systemCertificates": True}, None),
+                ({"systemCertificates": "false"}, None),
+                ({"systemCertificates": False}, "bundled"),
+            ):
+                with self.subTest(saved=saved):
+                    if saved is not None:
+                        settings.write_text(json.dumps(saved))
+                    env = claude_connector.native_env({"env": {}}, False, tool_wait=60)
+                    self.assertEqual(env.get("CLAUDE_CODE_CERT_STORE"), store)
+
 
 class EffortTest(unittest.TestCase):
     def test_pi_effort_reaches_the_native_unchanged_including_xhigh(self) -> None:

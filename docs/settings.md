@@ -14,6 +14,7 @@ The settings file is `pi-claude-sub.json` in Pi's agent folder: `~/.pi/agent`, o
 | `usageReserve` | absent | Reserve percentages to include with each usage pool |
 | `usageRefreshSeconds` | `900` | Seconds between background usage refreshes while the background service runs. Accepts non-negative integers; `0` disables background refresh |
 | `loginExpiryWarnDays` | `7` | Days before your sign-in expires to warn in `script/setup --check` and the status line. Accepts non-negative integers; `0` disables the warning |
+| `systemCertificates` | `true` | With `true`, Claude Code trusts its own list of certificate authorities and the ones your system trusts. With `false`, it uses only its own list and does not search the macOS Keychain for certificates when it starts |
 | `serviceExitTimeoutSeconds` | `86400` | Seconds setup waits for the job's turns before unload, including turns on verified private workers. Also the grace period launchd gives all the job's workers during unload. Accepts integers from 1 to 2,147,483,647 |
 
 Setup asks nothing. When the file is missing or its `docsTrim` is not `true` or `false`, setup saves the default, and on later runs it keeps the value in the file. Setup changes only `docsTrim` and keeps every other key. Two options change what it saves:
@@ -26,6 +27,7 @@ A change to the file takes effect at these times:
 - `docsTrim`: with the next prompt you send. `PI_CLAUDE_SUB_DOCS_TRIM` overrides it.
 - `followNewestRelease`: when the next session starts.
 - `allowPaidCredits`: with the next request.
+- `systemCertificates`: with the next conversation. A running one keeps what it started with.
 - `usageReserve` and `loginExpiryWarnDays`: with the next usage reading.
 - `usageRefreshSeconds`: at the background service's next refresh.
 - `serviceExitTimeoutSeconds`: when you run `script/setup --service` again.
@@ -33,6 +35,8 @@ A change to the file takes effect at these times:
 `allowPaidCredits` decides what happens after a plan limit is used up on an account that has usage credits turned on. Having credits turned on changes nothing while your plan has allowance left. The stop covers only the models that the used-up limit covers. It ends when the limit resets, or earlier when a usage reading shows allowance left. Any value other than `true` counts as `false`, and `script/setup --check` reports a value that is neither.
 
 Claude Code reports credit use only after a request, so one request can be charged before the bridge stops. Requests that are already running at that moment can be charged too. To rule out every charge, turn usage credits off in your Claude account.
+
+`systemCertificates` can stop a rare hang on a Mac. When Claude Code starts, it asks macOS for the system's certificates. If the Keychain holds a smart card or a key in the Secure Enclave, macOS can leave that question unanswered, and Claude Code then waits until `PI_CLAUDE_SUB_SILENCE_SECONDS` ends the turn. We saw this when many runs started at the same moment. Set the value to `false` to avoid it. Keep `true` when your company or a proxy adds its own certificate to your system, because requests would fail without it. Any value other than `false` counts as `true`.
 
 `usageReserve` tells other packages how much of your plan to leave unused. The bridge passes it on with each usage reading and does not enforce it. The value is a non-empty list of rows. Each row has a unique positive integer `seconds` and a `percent` from 0 to 100. For example, `{"usageReserve": [{"seconds": 3600, "percent": 20}]}` asks other packages to leave 20 percent for the last hour. The bridge omits an invalid table, and `script/setup --check` reports it.
 
