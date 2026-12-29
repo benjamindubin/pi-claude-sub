@@ -1,10 +1,12 @@
 # Runs every check on fresh machines. The linux job runs the static checks and the credential-free tests on every
 # push. The macos job runs the credential-free tests on macOS with the system python3, on a push to main and when
 # started by hand. It runs them on Node 22 and on Node 24.15.0, whose fetch can crash on macOS when a connection is
-# reset (tests/core/local-request.test.mjs). Both also run the installed tests with real Pi and Claude Code. They need no sign-in: the
-# test runner gives each job an empty HOME of its own, so a test that needs one is reported as skipped. A newer run of the same branch cancels an older one. The final job,
-# named check, is the one branch protection requires; it passes when linux passed and macos passed or was skipped.
-# Every action is pinned to a commit, every downloaded tool to a checksum, and every pip package to a version.
+# reset (tests/core/local-request.test.mjs). Both also run the installed tests with real Pi and Claude Code. They need
+# no sign-in: a test that needs one is reported as skipped. The installed tests get the caller's HOME, and on macOS a
+# signed-out claude in the account's own HOME fails them, so the macos job calls script/test with an empty HOME. A
+# newer run of the same branch cancels an older one. The final job, named check, is the one branch protection
+# requires; it passes when linux passed and macos passed or was skipped. Every action is pinned to a commit, every
+# downloaded tool to a checksum, and every pip package to a version.
 name: check
 
 on:
@@ -93,7 +95,8 @@ jobs:
       - name: Test
         run: |
           python3 --version
-          script/test --tests-only --installed
+          mkdir "$RUNNER_TEMP/home"
+          HOME="$RUNNER_TEMP/home" script/test --tests-only --installed
 
   check:
     # GitHub counts a skipped required check as passed, so this job always runs. It fails unless linux passed and
