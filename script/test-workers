@@ -1,12 +1,14 @@
 #!/bin/sh
-# Prints how many test files may run at once: the cores a lease granted this run, read from
-# TEST_LEASE_CORES when it is a positive whole number, times TEST_FILES_PER_CORE. Prints nothing
-# when no valid lease is set or when TEST_FILES_PER_CORE is greater than 1 and either factor has ten or
-# more digits (avoiding 64-bit shell arithmetic overflow), so the test runner keeps its own default.
+# Prints how many test files the test pool, script/test-pool.mjs or script/test-pool, may run at once. Prints nothing
+# when it cannot tell, and the pool then uses its own default.
 #
-# TEST_FILES_PER_CORE is how many test files run on each leased core: 1 unless it is set to a positive whole number. A
-# suite whose files mostly wait on other processes and the network sets it higher, so its files fill the cores the
-# lease granted.
+# TEST_LEASE_CORES is how many of the computer's cores this run may use. Whoever starts the run sets it, for example to
+# share a computer between several runs. Without a positive whole number there, this prints nothing.
+#
+# TEST_FILES_PER_CORE is how many test files run on each of those cores: 1 unless it is set to a positive whole number.
+# A suite whose files mostly wait on other processes and the network sets it higher, so that its files keep the cores
+# busy. When it is more than 1 and either number has ten or more digits, this prints nothing, because their product
+# could be too large for the shell.
 case "${TEST_LEASE_CORES:-}" in
   "" | 0* | *[!0123456789]*) ;;
   *)

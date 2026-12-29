@@ -24,7 +24,7 @@ import tempfile
 import time
 import traceback
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, TextIO, Tuple
 
 SELF_PATH = os.path.abspath(__file__)
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(SELF_PATH), ".."))
@@ -49,8 +49,9 @@ MESSAGES: Dict[str, str] = {
     "test_pool_invalid_arg": "Invalid option: {detail}.",
     "test_pool_invalid_plan": "Invalid test plan at {path}: {detail}.",
     "test_pool_start": "Running {jobs} jobs, {workers} at a time ({cores} checker slots).",
-    "test_pool_recorded_all": "All {jobs} jobs ({tests} tests) already passed on this code, the last one {age} ago on {host}. Nothing to run. Pass --fresh to run them again.",
+    "test_pool_recorded_all": "All {jobs} jobs ({tests} tests) already passed on this code, the last one {age} ago. Nothing to run. Pass --fresh to run them again.",
     "test_pool_recorded_some": "{covered} of {jobs} jobs already passed on this code. Running the other {rest}.",
+    "test_pool_not_reused": "Did not reuse the passes saved for this code: {reason}.",
     "test_pool_not_added": "Some files are new or deleted and not added to Git yet. Run git add first, and this run also counts after the commit.",
     "test_pool_job_ok": "ok   {seconds}s {name}",
     "test_pool_job_skipped_check": "     {name}: {line}",
@@ -63,6 +64,7 @@ MESSAGES: Dict[str, str] = {
     "test_pool_leftovers_job_folder": "Files left by {name} in its job folder, outside its TMPDIR and HOME: {files}",
     "test_pool_leftovers_run_folder": "Files left in the run folder, outside every job's folder: {files}",
     "test_pool_leftovers_processes": "Processes left running by {name} after exit: {pids}",
+    "test_pool_waiting": "{name} has ended, but processes it started have not: {pids}. Press Ctrl-C again, or send a second stop signal, to end them.",
     "test_pool_quiet": "Stopped {name}: it reported nothing for {seconds} seconds, so it counts as failed. A program it started may still be running. TEST_QUIET_SECONDS changes this limit, and 0 turns it off.",
     "test_pool_expect_short": "Job {name} reported {actual} tests, fewer than the expected {expected}.",
     "test_pool_expect_short_screens": "Job {name} reported {actual} real-terminal checks, fewer than the expected {expected}.",
@@ -108,7 +110,8 @@ _FMT_TOKEN_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
 
 
 # Runs one unittest target as `python -m unittest -v` does, without the classes it imports from another target of the
-# same plan entry. The Node pool holds the same program.
+# same plan entry. Repositories with Node run their tests with a Node version of this file, script/test-pool.mjs. It
+# holds the same program.
 UNITTEST_ONCE = """import json, os, sys, unittest
 from unittest import TestCase, TestLoader
 
@@ -195,9 +198,37 @@ def fmt_seconds(elapsed_s: float) -> str:
     return f"{elapsed_s:.1f}"
 
 
+# The streams whose reader has gone, as in `script/test | head -n 1`. The run then stops as for SIGTERM.
+unread: List[str] = []
+
+
+def write_text(stream: TextIO, text: str) -> None:
+    try:
+        stream.write(text)
+        stream.flush()
+    except BrokenPipeError:
+        unread.append(stream.name)
+        # Nothing more is printed, what the streams still hold included.
+        null = os.open(os.devnull, os.O_WRONLY)
+        for fd in (1, 2):
+            os.dup2(null, fd)
+        os.close(null)
+
+
 def write_out(line: str) -> None:
-    sys.stdout.write(line + "\n")
-    sys.stdout.flush()
+    write_text(sys.stdout, line + "\n")
+
+
+def write_err(line: str) -> None:
+    write_text(sys.stderr, line + "\n")
+
+
+# The codes a program adds to color its output or to link a word in it.
+_COLOR_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+
+
+def without_colors(text: str) -> str:
+    return _COLOR_RE.sub("", text)
 
 
 # Lines a passing job prints when it skipped a checker that is not installed, so a green run still shows them.
@@ -226,8 +257,13 @@ def skipped_tests(kind: str, output: str) -> List[str]:
             # Node says SKIP in the reason's place when there is none.
             lines.append(named(node.group(1), "" if node.group(2) == "SKIP" else node.group(2)))
         elif py:
-            test, reason = json.loads(py.group(1))
-            lines.append(named(test, reason))
+            try:
+                test, reason = json.loads(py.group(1))
+            except ValueError:
+                continue
+            # A test can print such a line too.
+            if isinstance(test, str) and isinstance(reason, str):
+                lines.append(named(test, reason))
         elif inner:
             lines.append(inner.group(1))
     return lines
@@ -349,6 +385,7 @@ def run_leader(args: List[str]) -> int:
 
     child_pgid = child.pid
     stop_requested = False
+    killed = False
     parent_gone = False
     child_exited = False
     exit_code: Optional[int] = None
@@ -422,6 +459,7 @@ def run_leader(args: List[str]) -> int:
                                 signal_group(sig_num)
                         elif line == "KILL":
                             stop_requested = True
+                            killed = True
                             signal_group(signal.SIGKILL)
         else:
             time.sleep(0.02)
@@ -459,6 +497,10 @@ def run_leader(args: List[str]) -> int:
                 if not stop_requested and not quiet and is_group_alive():
                     leftover_pids = list_group_pids(child_pgid)
                     signal_group(signal.SIGKILL)
+                elif stop_requested and not (killed or parent_gone) and is_group_alive():
+                    # A stop gives these processes all the time they need, so the pool says what the run waits for.
+                    sys.stdout.write(json.dumps({"waitingPids": list_group_pids(child_pgid)}) + "\n")
+                    sys.stdout.flush()
 
         if child_exited and not is_group_alive():
             break
@@ -647,6 +689,7 @@ def load_and_validate_plan(repo_root: str) -> Tuple[Optional[Dict[str, Any]], Op
     if not isinstance(jobs_raw, list) or len(jobs_raw) == 0:
         return None, "jobs must be a non-empty array", plan_path
 
+    # receipt_blockers here and each job's sandbox below are checked only for other programs that read the plan.
     blockers = raw.get("receipt_blockers", [])
     if not isinstance(blockers, list) or not all(is_safe_rel_path(p) for p in blockers):
         return None, "receipt_blockers must be an array of relative paths", plan_path
@@ -1001,8 +1044,8 @@ def resolve_worker_budget(repo_root: str) -> Tuple[int, int]:
 
 
 def duration_files(repo_root: str) -> List[str]:
-    """Where job times are kept: in this checkout, and beside the saved passes for every checkout of the repository on
-    this computer, because a check runs the suite in a new checkout each time."""
+    """Where job times are kept: in this checkout, which is the working copy that holds this file, and beside the saved
+    passes for every other working copy of the repository on this computer, such as a new clone or a Git worktree."""
     files = [os.path.join(repo_root, ".test-cache", "durations.json")]
     folder = records_folder()
     if folder is None:
@@ -1013,6 +1056,12 @@ def duration_files(repo_root: str) -> List[str]:
     if named:
         files.append(os.path.join(folder, "durations", f"{named.group(1)}__{named.group(2)}.json"))
     return files
+
+
+def existing_folder(path: str) -> str:
+    """The closest folder above a path that is there now."""
+    parent = os.path.dirname(path)
+    return parent if parent == path or os.path.exists(parent) else existing_folder(parent)
 
 
 def read_durations(path: str) -> Dict[str, float]:
@@ -1030,8 +1079,9 @@ def read_durations(path: str) -> Dict[str, float]:
         return {}
 
 
-def save_durations(path: str, updates: Dict[str, float]) -> None:
-    if not updates:
+def save_durations(path: str, base: str, updates: Dict[str, float]) -> None:
+    # A folder that was there at the start and is gone now was removed on purpose, so it stays away.
+    if not updates or not os.path.exists(base):
         return
     folder = os.path.dirname(path)
     tmp_path = os.path.join(folder, f".durations.{os.getpid()}.tmp")
@@ -1193,13 +1243,8 @@ def remove_link_safe(target_path: str) -> None:
         try:
             os.unlink(target_path)
         except OSError:
-            try:
-                parent = os.path.dirname(target_path)
-                pst = os.lstat(parent)
-                os.chmod(parent, (pst.st_mode & 0o777) | 0o700)
-                os.unlink(target_path)
-            except OSError:
-                pass
+            # Best effort. The folder that holds the target is not the pool's, so its permissions stay as they are.
+            pass
         return
 
     try:
@@ -1264,12 +1309,6 @@ def quarantine_remove(path: str, ident: FolderId, empty_only: bool, label: str) 
         if not empty_only and folder_identity(path) == ident:
             remove_link_safe(path)
         return None
-    if os.environ.get("TEST_POOL_TEST_SWAP_BEFORE_REMOVE") == path:
-        try:
-            os.rename(path, path + "-displaced")
-            os.mkdir(path)
-        except OSError:
-            pass
     moved = os.path.join(quarantine, "dir")
     try:
         os.rename(path, moved)
@@ -1408,16 +1447,18 @@ class CodeReader:
             saved = math.floor(os.stat(index).st_mtime)
             os.utime(self.env["GIT_INDEX_FILE"], (saved, saved))
 
-    def git(self, *args: str) -> Optional[str]:
-        return command_output(["git", "-C", self.repo_root, "-c", "core.fsmonitor=false", *args], self.env)
+    def git(self, *args: str, env: Optional[Dict[str, str]] = None) -> Optional[str]:
+        # A split index would write its shared part into the repository, and delete the part the repository's own index
+        # uses.
+        options = ["-C", self.repo_root, "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false"]
+        return command_output(["git", *options, *args], self.env if env is None else env)
 
     def tree(self) -> Optional[str]:
         return None if self.git("add", "-A") is None else self.git("write-tree")
 
     def not_added(self) -> Optional[str]:
         """New and deleted files that the repository's own index does not have yet."""
-        command = ["git", "-C", self.repo_root, "-c", "core.fsmonitor=false", "ls-files"]
-        return command_output([*command, "--others", "--deleted", "--exclude-standard"], self.own_env)
+        return self.git("ls-files", "--others", "--deleted", "--exclude-standard", env=self.own_env)
 
     def close(self) -> None:
         if self.dir is not None:
@@ -1529,7 +1570,9 @@ class Records:
         # A job may install node_modules, so a checkout without it is judged when a pass is saved. A stale .venv never
         # waits.
         self.had_packages = os.path.exists(os.path.join(code.repo_root, "node_modules"))
-        self.problem = packages_problem(code.repo_root) if self.had_packages else venv_problem(code.repo_root)
+        # Why the installed packages rule out every saved pass, or None.
+        self.stale = packages_problem(code.repo_root) if self.had_packages else venv_problem(code.repo_root)
+        self.problem = self.stale
         self.waiting: List[Dict[str, Any]] = []
         self.unsaved = False
         self.pruned = False
@@ -1776,15 +1819,15 @@ def run_pool() -> int:
         except (OSError, OverflowError):
             arg_err = "--results-fd names a descriptor that is not open"
     if arg_err or opts is None:
-        sys.stderr.write(fmt("test_pool_invalid_arg", detail=arg_err or "invalid arguments") + "\n")
-        sys.stderr.write(fmt("test_pool_usage", program=program) + "\n")
+        write_err(fmt("test_pool_invalid_arg", detail=arg_err or "invalid arguments"))
+        write_err(fmt("test_pool_usage", program=program))
         cleanup_raw_own()
         return 2
 
     run_root = os.path.abspath(opts["run_root"])
     if not os.path.isdir(run_root):
-        sys.stderr.write(fmt("test_pool_invalid_arg", detail=f"--run-root does not exist: {opts['run_root']}") + "\n")
-        sys.stderr.write(fmt("test_pool_usage", program=program) + "\n")
+        write_err(fmt("test_pool_invalid_arg", detail=f"--run-root does not exist: {opts['run_root']}"))
+        write_err(fmt("test_pool_usage", program=program))
         cleanup_raw_own()
         return 2
 
@@ -1808,7 +1851,7 @@ def run_pool() -> int:
 
     plan, plan_err, plan_path = load_and_validate_plan(REPO_ROOT)
     if plan_err or plan is None:
-        sys.stderr.write(fmt("test_pool_invalid_plan", path=plan_path, detail=plan_err or "invalid plan") + "\n")
+        write_err(fmt("test_pool_invalid_plan", path=plan_path, detail=plan_err or "invalid plan"))
         cleanup_raw_own()
         return 2
 
@@ -1827,8 +1870,8 @@ def run_pool() -> int:
             elif target in eligible_entries:
                 queue.extend(eligible_entries[target])
             else:
-                sys.stderr.write(fmt("test_pool_invalid_arg", detail=f'unknown --only target "{target}"') + "\n")
-                sys.stderr.write(fmt("test_pool_usage", program=program) + "\n")
+                write_err(fmt("test_pool_invalid_arg", detail=f'unknown --only target "{target}"'))
+                write_err(fmt("test_pool_usage", program=program))
                 cleanup_raw_own()
                 return 2
         while queue:
@@ -1856,6 +1899,9 @@ def run_pool() -> int:
             kept = records.find(j)
             if kept is not None:
                 saved[j["name"]] = kept
+        if records.stale is not None and saved:
+            saved.clear()
+            write_out(fmt("test_pool_not_reused", reason=records.stale))
         # A job another one waits for may make something that job needs, so it runs beside it.
         needed = [j for j in selected_regular if j["name"] not in saved]
         for j in needed:
@@ -1869,7 +1915,7 @@ def run_pool() -> int:
     saved_jobs = saved_regular + [j for j in selected_finally if j not in finally_jobs]
     nothing_to_run = bool(saved_jobs) and not regular_jobs and not finally_jobs
     leased_cores, worker_limit = resolve_worker_budget(REPO_ROOT)
-    durations = duration_files(REPO_ROOT)
+    durations = {path: existing_folder(path) for path in duration_files(REPO_ROOT)}
     saved_durations: Dict[str, float] = {}
     for path in durations:
         saved_durations.update(read_durations(path))
@@ -1900,7 +1946,6 @@ def run_pool() -> int:
                 jobs=len(passes),
                 tests=sum(counted_tests(r["counts"]["tests"], r["counts"]["screens"])[0] for r in passes),
                 age=fmt_age(time.time() - ended_at(last)),
-                host=last["host"],
             )
         )
     else:
@@ -1940,6 +1985,8 @@ def run_pool() -> int:
 
     def drain_stop_events() -> None:
         nonlocal stop_signal, second_stop
+        if unread and stop_signal is None and not stop_events:
+            stop_events.append("SIGTERM")
         while stop_events:
             sig = stop_events.pop(0)
             if stop_signal is None:
@@ -1975,8 +2022,18 @@ def run_pool() -> int:
             return f"signal {sig}"
         return f"exit {code if code is not None else 1}"
 
+    def fail_unstarted(job: Dict[str, Any], outcome: str) -> str:
+        write_out(fmt("test_pool_job_fail", seconds=fmt_seconds(0), name=job["name"], outcome=outcome))
+        rec: Dict[str, Any] = {"job": job, "passed": False, "outcome": outcome, "elapsed_s": 0.0}
+        rec.update(counters=parse_job_counters(""), leftovers=[], leftover_pids=[])
+        results[job["name"]] = rec
+        ran_list.append(rec)
+        if records is not None:
+            records.forget(job["name"])
+        return outcome
+
     def launch_job(job: Dict[str, Any], effective_slots: int) -> Optional[str]:
-        """Start a job. Returns why it failed when its folder cannot be made, or None."""
+        """Start a job. Returns why it failed when its folder cannot be made or its leader not started, or None."""
         nonlocal job_counter
         job_counter += 1
         idx = job_counter
@@ -1991,7 +2048,8 @@ def run_pool() -> int:
         env["TMPDIR"] = tmp_dir
         env["HOME"] = home_dir
         if job["slots"] > 1:
-            # Without a lease, a job that may use every slot keeps its own runner's default.
+            # Whoever starts this run may lease it a number of cores with TEST_LEASE_CORES. Without that, a job that may
+            # use every slot keeps its own runner's default.
             if has_lease() or effective_slots < worker_limit:
                 env["TEST_LEASE_CORES"] = str(effective_slots)
             if "TEST_FILES_PER_CORE" not in job["env"]:
@@ -2010,28 +2068,23 @@ def run_pool() -> int:
             # Something else holds the name, so it is a leftover and not this job's folder.
             if job_dir not in recorded:
                 del job_folder_names[str(idx)]
-            outcome = f"no job folder: {errno.errorcode.get(err.errno or 0, 'error')}"
-            write_out(fmt("test_pool_job_fail", seconds=fmt_seconds(0), name=job["name"], outcome=outcome))
-            rec: Dict[str, Any] = {"job": job, "passed": False, "outcome": outcome, "elapsed_s": 0.0}
-            rec.update(counters=parse_job_counters(""), leftovers=[], leftover_pids=[])
-            results[job["name"]] = rec
-            ran_list.append(rec)
-            if records is not None:
-                records.forget(job["name"])
-            return outcome
+            return fail_unstarted(job, f"no job folder: {errno.errorcode.get(err.errno or 0, 'error')}")
 
         quiet_seconds = quiet_limit() if job["kind"] == "node-test" else 0
-        proc = subprocess.Popen(
-            [sys.executable, SELF_PATH, "--internal-leader", log_path, job["cwd"], env_path, str(quiet_seconds), "--"]
-            + job["argv"],
-            cwd=job["cwd"],
-            env=os.environ.copy(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
+        leader = [sys.executable, SELF_PATH, "--internal-leader", log_path, job["cwd"], env_path, str(quiet_seconds)]
+        try:
+            proc = subprocess.Popen(
+                [*leader, "--", *job["argv"]],
+                cwd=job["cwd"],
+                env=os.environ.copy(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as err:
+            return fail_unstarted(job, f"leader failed: {errno.errorcode.get(err.errno or 0, 'error')}")
         active[job["name"]] = {
             "job": job,
             "proc": proc,
@@ -2040,6 +2093,8 @@ def run_pool() -> int:
             "log_path": log_path,
             "quiet_seconds": quiet_seconds,
             "start_s": time.monotonic(),
+            "leader_out": b"",
+            "waiting_shown": False,
         }
         if second_stop:
             try:
@@ -2058,6 +2113,21 @@ def run_pool() -> int:
 
         return None
 
+    def show_waiting(jname: str) -> None:
+        """Say once which processes a stopped job waits for, when its leader has reported them."""
+        info = active[jname]
+        pipe = info["proc"].stdout
+        while not info["waiting_shown"] and select.select([pipe], [], [], 0)[0]:
+            chunk = os.read(pipe.fileno(), 4096)
+            if not chunk:
+                break
+            info["leader_out"] += chunk
+            for line in info["leader_out"].split(b"\n")[:-1]:
+                if line.startswith(b'{"waitingPids"'):
+                    info["waiting_shown"] = True
+                    pids = ", ".join(map(str, json.loads(line)["waitingPids"]))
+                    write_out(fmt("test_pool_waiting", name=jname, pids=pids))
+
     def finish_job(jname: str) -> Dict[str, Any]:
         # Remove from active before reaping leader.
         info = active.pop(jname)
@@ -2068,12 +2138,12 @@ def run_pool() -> int:
                 proc.stdin.close()
         except OSError:
             pass
-        leader_out_bytes = b""
+        leader_out_bytes: bytes = info["leader_out"]
         if proc.stdout:
             try:
-                leader_out_bytes = proc.stdout.read()
+                leader_out_bytes += proc.stdout.read()
             except OSError:
-                leader_out_bytes = b""
+                pass
             try:
                 proc.stdout.close()
             except OSError:
@@ -2105,10 +2175,15 @@ def run_pool() -> int:
                 output = fh.read()
         except OSError:
             output = ""
+        # A leader that could not write to the job's log reports why here.
+        if not output and isinstance(parsed, dict) and parsed.get("spawnError"):
+            output = f"spawn error: {parsed['spawnError']}\n"
 
+        # A runner may color its lines, so they are read without the color codes. The output is shown as it was.
+        plain = without_colors(output)
         if job["kind"] == "unittest":
-            repeats.extend(repeat_lines(output))
-        counters = parse_job_counters(output)
+            repeats.extend(repeat_lines(plain))
+        counters = parse_job_counters(plain)
         leftovers = list_relative_entries(info["tmp_dir"])
         quiet = parsed is not None and parsed.get("quiet") is True
         raw_outcome = "leader failed" if report_missing else format_raw_outcome(code, sig)
@@ -2137,17 +2212,18 @@ def run_pool() -> int:
             outcome = "leftover files"
 
         sec = fmt_seconds(elapsed_s)
-        skipped_checks = [line for line in output.splitlines() if _SKIPPED_CHECK_RE.match(line)] if passed else []
+        skipped_checks = [
+            line for line in output.splitlines() if passed and _SKIPPED_CHECK_RE.match(without_colors(line))
+        ]
         if passed:
             write_out(fmt("test_pool_job_ok", seconds=sec, name=jname))
-            for line in skipped_checks + skipped_tests(job["kind"], output):
+            for line in skipped_checks + skipped_tests(job["kind"], plain):
                 write_out(fmt("test_pool_job_skipped_check", name=jname, line=line))
         else:
             write_out(fmt("test_pool_job_fail", seconds=sec, name=jname, outcome=outcome))
             if output:
                 write_out(fmt("test_pool_job_output_header", name=jname, outcome=outcome, seconds=sec))
-                sys.stdout.write(output if output.endswith("\n") else output + "\n")
-                sys.stdout.flush()
+                write_out(output[:-1] if output.endswith("\n") else output)
         if quiet:
             write_out(fmt("test_pool_quiet", name=jname, seconds=info["quiet_seconds"]))
         if leftovers:
@@ -2189,6 +2265,8 @@ def run_pool() -> int:
 
         # Reap any finished leaders.
         for jname in list(active.keys()):
+            if stop_signal is not None:
+                show_waiting(jname)
             if active[jname]["proc"].poll() is not None:
                 eff = active[jname]["effective_slots"]
                 is_chk = active[jname]["job"]["checker"]
@@ -2262,10 +2340,15 @@ def run_pool() -> int:
         launch_job(job, eff)
         while job["name"] in active:
             drain_stop_events()
+            if stop_signal is not None:
+                show_waiting(job["name"])
             if active[job["name"]]["proc"].poll() is not None:
                 finish_job(job["name"])
                 break
             time.sleep(0.02)
+
+    # The last job's lines may be what found the reader gone.
+    drain_stop_events()
 
     # Group-level expect check when all members ran and no stop interrupted.
     groups = []
@@ -2354,8 +2437,7 @@ def run_pool() -> int:
         {os.path.join(jobs_dir, idx): name for idx, name in job_folder_names.items()},
     )
     for line in folder_reports:
-        sys.stderr.write(line + "\n")
-    sys.stderr.flush()
+        write_err(line)
 
     not_saved: Optional[str] = None
     if records is not None:
@@ -2374,8 +2456,8 @@ def run_pool() -> int:
     # Save passing job durations atomically.
     if stop_signal is None:
         updates = {rec["job"]["name"]: round(rec["elapsed_s"], 2) for rec in ran_list if rec["passed"]}
-        for path in durations:
-            save_durations(path, updates)
+        for path, base in durations.items():
+            save_durations(path, base, updates)
 
     total_elapsed_s = time.monotonic() - run_start
     totals = {
