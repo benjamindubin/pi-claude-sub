@@ -51,6 +51,15 @@ MESSAGES: Dict[str, str] = {
     "test_pool_start": "Running {jobs} jobs, {workers} at a time ({cores} checker slots).",
     "test_pool_recorded_all": "All {jobs} jobs ({tests} tests) already passed on this code, the last one {age} ago. Nothing to run. Pass --fresh to run them again.",
     "test_pool_recorded_some": "{covered} of {jobs} jobs already passed on this code. Running the other {rest}.",
+    "test_pool_unaffected_all": "{covered} of {jobs} jobs already passed on this code, and {unaffected} more did not run because nothing they read has changed. Nothing to run. To run them now, add --fresh. To run them for every change, set reuse_unaffected to false in script/test-plan.json.",
+    "test_pool_unaffected_some": "{covered} of {jobs} jobs already passed on this code, and {unaffected} more did not run because nothing they read has changed. Running the other {rest}. To run them all, add --fresh. To run them for every change, set reuse_unaffected to false in script/test-plan.json.",
+    "test_pool_no_footprints": "Did not record what the tests read, so they run again after any change: {reason}.",
+    "test_pool_no_clones": "copy-on-write copies from {root} to {path} do not work",
+    "test_pool_no_trace": "the access times of files do not show {step} as expected",
+    "test_pool_no_copy": "copying the checkout failed ({detail})",
+    "test_pool_no_link_copy": "the symbolic link {path} would lead to another place in a copy",
+    "test_pool_wrong_footprint": "{name} failed, although nothing it was seen to read has changed since it passed. Until its own file changes, it runs again after any change.",
+    "test_pool_mark_not_saved": "{name} failed, although nothing it was seen to read has changed since it passed. The note that makes it run after every change could not be saved ({detail}). Remove the cause. Without that note, only a run with --fresh is sure to include this test.",
     "test_pool_not_reused": "Did not reuse the passes saved for this code: {reason}.",
     "test_pool_not_added": "Some files are new or deleted and not added to Git yet. Run git add first, and this run also counts after the commit.",
     "test_pool_job_ok": "ok   {seconds}s {name}",
@@ -681,6 +690,8 @@ def load_and_validate_plan(repo_root: str) -> Tuple[Optional[Dict[str, Any]], Op
     if not isinstance(raw, dict):
         return None, "top-level value must be an object", plan_path
     for k in raw:
+        if k == "reuse_unaffected":
+            return None, "reuse_unaffected works only with script/test-pool.mjs", plan_path
         if k not in ALLOWED_TOP_KEYS:
             return None, f'unknown top-level property "{k}"', plan_path
     if raw.get("schema") != "test-plan.v1":
