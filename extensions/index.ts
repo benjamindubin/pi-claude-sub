@@ -77,6 +77,7 @@ import {
   post,
   python,
   STATE_DIR,
+  signInOnlyOnDesktop,
   takeLock,
   unidentifiedEndpointNote,
 } from "./endpoint.ts";
@@ -484,11 +485,13 @@ export function usageFresh(cached: Json | null): boolean {
 
 /** The subscription's usage: the cached reading when it is fresh, else a new one (`endpoint.py usage`). One Pi
  * process reads at a time; the others use its result. A Pi that may not own the endpoint (`notOwner`) uses the cached
- * reading however old: a new one takes a lock in the state folder and runs the CLI, which signs in. */
+ * reading however old: a new one takes a lock in the state folder and runs the CLI, which signs in. So does a Pi that
+ * cannot open the login Keychain (`signInOnlyOnDesktop`), when there is a cached reading: the background service in the
+ * desktop session keeps it current. */
 export async function readUsage(force = false): Promise<Json | null> {
   const cached = readCachedUsage();
   if (!force && cached && usageFresh(cached)) return cached;
-  if (notOwner()) return cached;
+  if (notOwner() || (cached && (await signInOnlyOnDesktop()))) return cached;
   mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   if (!takeLock(USAGE_LOCK)) return cached;
   try {
@@ -1079,15 +1082,19 @@ export default function (pi: ExtensionAPI): void {
   // provider to refresh each time any package registers a provider, often many times in a row while it starts, so
   // calls share the one running, and `refreshModels` reuses an answer (or a failure) younger than REFRESH_REUSE_MS.
   // Discovery asks afresh, sharing only a running call. A Pi that may not own the endpoint (`notOwner`) never asks:
-  // the command runs the CLI, which signs in and writes the saved list, so that Pi offers the saved list.
+  // the command runs the CLI, which signs in and writes the saved list, so that Pi offers the saved list. Neither does
+  // a Pi that cannot open the login Keychain (`signInOnlyOnDesktop`), while it has a list to offer.
   let refreshing: Promise<Json | null> | null = null;
   let lastRefresh: { at: number; record: Json | null } | null = null;
   const refreshList = (reuse: boolean): Promise<Json | null> => {
     if (notOwner()) return Promise.resolve(null);
     if (reuse && lastRefresh && Date.now() - lastRefresh.at < REFRESH_REUSE_MS)
       return Promise.resolve(lastRefresh.record);
-    refreshing ??= endpointCommand(["models", "--refresh"], REFRESH_TIMEOUT_MS)
-      .then((out) => modelsRecord(out))
+    const ask = async () => {
+      if (offered.length && (await signInOnlyOnDesktop())) return null;
+      return modelsRecord(await endpointCommand(["models", "--refresh"], REFRESH_TIMEOUT_MS));
+    };
+    refreshing ??= ask()
       .catch(() => null)
       .then((record) => {
         lastRefresh = { at: Date.now(), record };
