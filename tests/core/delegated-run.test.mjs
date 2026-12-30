@@ -119,18 +119,23 @@ writeFileSync(
   runner,
   `const ext = await import(${JSON.stringify(join(root, "extensions", "index.ts"))});
 const handlers = {};
+let models = [];
+const notices = [];
 ext.default({
   on: (name, handler) => { handlers[name] = handler; },
-  registerProvider: () => {},
+  registerProvider: (_name, provider) => { models = provider.models.map(({ id }) => id); },
   registerCommand: () => {},
   events: { on: () => () => {}, emit: () => {} },
 });
 const ctx = {
   sessionManager: { getSessionId: () => "s1", getBranch: () => [], getEntries: () => [] },
   model: { provider: ${JSON.stringify(PROVIDER)}, id: "model-a" },
-  ui: { setStatus: () => {} },
+  ui: { setStatus: () => {}, notify: (text) => { notices.push(text); } },
 };
 handlers.session_start({}, ctx);
+// A new conversation in the same process.
+await handlers.session_shutdown({ reason: "new" });
+handlers.session_start({ reason: "new" }, ctx);
 let result;
 try {
   const found = await ext.ensureEndpoint();
@@ -138,11 +143,12 @@ try {
 } catch (error) {
   result = { error: String(error?.message ?? error) };
 }
-const usage = await ext.readUsage(true);
+const usage = await ext.readUsage(process.env.BRIDGE_TEST_UNFORCED !== "1");
 result.usageObservedAt = usage?.observedAt ?? null;
 // Background work the session start began (a refresh, a usage reading) has time to run.
 await new Promise((resolve) => setTimeout(resolve, 1500));
 await handlers.session_shutdown({ reason: "quit" });
+Object.assign(result, { models, notices });
 process.stdout.write(JSON.stringify(result));
 process.exit(0);
 `,
@@ -370,6 +376,86 @@ test("an ordinary Pi still refreshes the model list, reads usage itself and hold
   assert.match(callsMade(), /models --refresh/);
   assert.match(callsMade(), /usage/);
   assert.equal(existsSync(join(sandboxState, "usage.d")), true, "the sandbox usage file is written");
+});
+
+/**
+ * The settings of a Mac session that cannot open the login Keychain, as over SSH, and the number of times it was asked.
+ * @param {import("node:test").TestContext} t
+ */
+function lockedKeychain(t) {
+  const folder = tempDir("bridge-locked-keychain-", t);
+  const log = join(folder, "asked");
+  const security = join(folder, "security");
+  writeFileSync(log, "");
+  writeFileSync(
+    security,
+    `#!/bin/sh\necho "$1" >> "${log}"\necho "security: SecKeychainCopySettings: User interaction is not allowed." >&2\nexit 36\n`,
+    { mode: 0o755 },
+  );
+  mkdirSync(join(folder, "Library", "Keychains"), { recursive: true });
+  writeFileSync(join(folder, "Library", "Keychains", "login.keychain-db"), "");
+  return {
+    env: { HOME: folder, [`${ENV}_SECURITY`]: security, [`${ENV}_SIGN_IN_FILES`]: "" },
+    asked: () => readFileSync(log, "utf8").split("\n").filter(Boolean).length,
+  };
+}
+
+test("a Pi that cannot open the login Keychain keeps the saved list and usage, and asks the Keychain once", {
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  fresh(t);
+  const endpoint = await runningEndpoint();
+  t.after(() => endpoint.close());
+  asked.length = 0;
+  const keychain = lockedKeychain(t);
+  const run = await runExtension({ ...keychain.env, BRIDGE_TEST_UNFORCED: "1" });
+  assert.equal(run.parsed.pid, 4242, JSON.stringify(run.parsed));
+  assert.equal(callsMade(), "", "no model-list refresh and no usage reading, which would ask the Keychain again");
+  assert.equal(run.parsed.usageObservedAt, reading.observedAt, "the saved reading is used");
+  assert.deepEqual(run.parsed.models, ["model-a"], "the saved model stays offered in the new conversation");
+  assert.equal(run.parsed.notices.length, 1, "one notice for the whole process");
+  assert.match(run.parsed.notices[0], /askLockedKeychain/, "it names the setting");
+  assert.doesNotMatch(run.parsed.notices[0], /\{\w+\}/, "every field is filled in");
+  assert.ok(asked.includes("/v1/hold"), "it still holds the endpoint, unlike a Pi that may not own it");
+  assert.equal(keychain.asked(), 1, "one question for the whole process, over two conversations");
+});
+
+test("with askLockedKeychain on, a Pi that cannot open the login Keychain asks as any other does", {
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  fresh(t);
+  const endpoint = await runningEndpoint();
+  t.after(() => endpoint.close());
+  const folder = tempDir("bridge-ask-locked-", t);
+  writeFileSync(join(folder, `${CONFIG.package}.json`), JSON.stringify({ askLockedKeychain: true }));
+  const run = await runExtension({ ...lockedKeychain(t).env, PI_CODING_AGENT_DIR: folder, BRIDGE_TEST_UNFORCED: "1" });
+  assert.match(callsMade(), /models --refresh/);
+  assert.match(callsMade(), /usage/);
+  assert.deepEqual(run.parsed.notices, []);
+});
+
+test("a forced usage reading is asked for although the login Keychain cannot be opened", {
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  fresh(t);
+  const endpoint = await runningEndpoint();
+  t.after(() => endpoint.close());
+  await runExtension(lockedKeychain(t).env);
+  assert.match(callsMade(), /usage/);
+  assert.doesNotMatch(callsMade(), /models --refresh/);
+});
+
+test("a Pi that cannot open the login Keychain still asks for a list and a reading when none was ever saved", {
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  fresh(t);
+  const endpoint = await runningEndpoint();
+  t.after(() => endpoint.close());
+  const empty = join(tempDir("bridge-no-saved-", t), "state");
+  mkdirSync(empty, { recursive: true });
+  await runExtension({ ...lockedKeychain(t).env, [`${ENV}_STATE_DIR`]: empty });
+  assert.match(callsMade(), /models --refresh/);
+  assert.match(callsMade(), /usage/);
 });
 
 // A sandbox that refuses writes to the state folder, as an operating-system sandbox around a delegated run does,

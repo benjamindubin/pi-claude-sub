@@ -15,6 +15,7 @@ The settings file is `pi-claude-sub.json` in Pi's agent folder: `~/.pi/agent`, o
 | `usageRefreshSeconds` | `900` | Seconds between background usage refreshes while the background service runs. Accepts non-negative integers; `0` disables background refresh |
 | `loginExpiryWarnDays` | `7` | Days before your sign-in expires to warn in `script/setup --check` and the status line. Accepts non-negative integers; `0` disables the warning |
 | `systemCertificates` | `true` | With `true`, Claude Code trusts its own list of certificate authorities and the ones your system trusts. With `false`, it uses only its own list and does not search the macOS Keychain for certificates when it starts |
+| `askLockedKeychain` | `false` | With `false`, a Pi that cannot open the macOS login Keychain, as over SSH, uses the saved model list and plan usage and does not ask Claude Code for new ones. With `true`, it asks each time, and macOS opens a password prompt that nobody can answer for each refused request |
 | `serviceExitTimeoutSeconds` | `86400` | Seconds setup waits for the job's turns before unload, including turns on verified private workers. Also the grace period launchd gives all the job's workers during unload. Accepts integers from 1 to 2,147,483,647 |
 
 Setup asks nothing. When the file is missing or its `docsTrim` is not `true` or `false`, setup saves the default, and on later runs it keeps the value in the file. Setup changes only `docsTrim` and keeps every other key. Two options change what it saves:
@@ -27,6 +28,7 @@ A change to the file takes effect at these times:
 - `docsTrim`: with the next prompt you send. `PI_CLAUDE_SUB_DOCS_TRIM` overrides it.
 - `followNewestRelease`: when the next session starts.
 - `allowPaidCredits`: with the next request.
+- `askLockedKeychain`: with the next model list or usage reading.
 - `systemCertificates`: with the next conversation. A running one keeps what it started with.
 - `usageReserve` and `loginExpiryWarnDays`: with the next usage reading.
 - `usageRefreshSeconds`: at the background service's next refresh.
