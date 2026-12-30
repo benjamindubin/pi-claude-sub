@@ -317,7 +317,7 @@
         "python3",
         "-B"
       ],
-      "expect": 21
+      "expect": 20
     },
     {
       "name": "core-node",
@@ -344,7 +344,7 @@
         "-B"
       ],
       "installed": true,
-      "expect": 13
+      "expect": 12
     },
     {
       "name": "run-checks",

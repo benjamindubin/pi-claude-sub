@@ -29,8 +29,7 @@ import claude_connector  # noqa: E402
 MODEL = "claude-sonnet-4-6"
 TOOLS = [{"name": "read", "description": "Read the fixture.", "input_schema": {"type": "object"}}]
 MARKER = "fixture-relay-marker-432-not-a-credential"
-# Longer than the 500,000 characters the bridge declares for each tool, so Claude Code saves it to a file.
-RESULT = MARKER + " " + "x " * 260_000
+RESULT = MARKER + " " + "x " * 45_000
 
 
 class SpillEndpoint(Endpoint):
@@ -116,9 +115,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(401)
             return
         if self.path.startswith("/v1/messages/count_tokens"):
-            # About four characters a token, so that Claude Code's token limit for a tool result can act.
-            count = {"input_tokens": int(self.headers["Content-Length"]) // 4}
-            self.reply(json.dumps(count).encode(), "application/json")
+            self.reply(b'{"input_tokens":20}', "application/json")
             return
         if self.path.split("?", 1)[0] != "/v1/messages":
             self.send_error(404)

@@ -100,8 +100,9 @@ RECEIPT_SCHEMA = f"{provider_core.SCHEMA_PREFIX}.receipt.v1"
 MCP_SERVER = "pi"
 MCP_PREFIX = "mcp__pi__"
 # Claude Code saves a tool result over 50,000 characters to a file and gives the model a short preview, unless the
-# tool declares a higher limit. 500,000 is the highest it takes. Pi decides how much of a result it sends.
-MAX_RESULT_CHARS = 500_000
+# tool declares another limit. Pi shortens the output of its own tools to 51,200 bytes, so 50,000 would cut that a
+# second time. A larger result still goes to a file.
+MAX_RESULT_CHARS = 60_000
 TOOL_USE_ID_KEY = "claudecode/toolUseId"
 FIXTURE_MARKER = ".claude-provider-fixture"
 PROJECT_MARKER = ".pi-claude-sub-tool-project-v1"
@@ -483,9 +484,6 @@ def native_env(launch: dict[str, Any], fixture: bool, *, tool_wait: float) -> di
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-        # A result with an image in it is held to this token count instead of its tool's declared size, 25,000
-        # unless set. Text rarely takes more than one token a character, so MAX_RESULT_CHARS of text fits.
-        "MAX_MCP_OUTPUT_TOKENS": str(MAX_RESULT_CHARS),
         # Pi compacts; this overrides autoCompactEnabled.
         "DISABLE_AUTO_COMPACT": "1",
         # The caller supplied the complete tool set; do not defer it to native search.

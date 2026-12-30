@@ -134,11 +134,6 @@ if os.path.exists(os.path.join(HERE, "cannot-start")):
     emit({"type": "worker", "event": "error", "class": "startup", "reason": "the Agent SDK is not installed"})
     os._exit(2)
 
-with OUT:
-    LOG.write(json.dumps({"type": "environment", "max_mcp_output_tokens": os.environ.get("MAX_MCP_OUTPUT_TOKENS")})
-              + "\n")
-    LOG.flush()
-
 for line in sys.stdin:
     with OUT:
         LOG.write(line)
@@ -511,25 +506,17 @@ class ClaudeSessionTest(unittest.TestCase):
                     self.assertEqual(len(response.tool_uses), count)
                     self.assertLess(took, 6, f"the response took {took:.1f} s")
 
-    def test_every_tool_is_declared_with_the_largest_result_size_claude_code_allows(self) -> None:
+    def test_every_tool_is_declared_with_a_size_that_holds_what_pi_has_shortened(self) -> None:
         other = {"name": "other", "description": "Another of Pi's tools.", "input_schema": {"type": "object"}}
         with ClaudeEndpoint() as endpoint:
             first = endpoint.messages([user("CALL-READ")], tools=[*TOOLS, other], **bound("sizes", 1))
             self.assertEqual(first.stop_reason, "tool_use", first.error)
             (listed,) = [m["tools"] for m in endpoint.sent() if m.get("type") == "mcp_tools"]
-        # 500,000 is where Claude Code 2.1.319 caps the annotation.
+        # Pi shortens its own output to 51,200 bytes, and Claude Code moves more than 50,000 characters to a file.
         self.assertEqual(
             {tool["name"]: tool.get("_meta") for tool in listed},
-            {tool["name"]: {"anthropic/maxResultSizeChars": 500_000} for tool in [*TOOLS, other]},
+            {tool["name"]: {"anthropic/maxResultSizeChars": 60_000} for tool in [*TOOLS, other]},
         )
-
-    def test_claude_code_s_token_limit_does_not_cut_a_result_that_holds_an_image(self) -> None:
-        with ClaudeEndpoint() as endpoint:
-            response = endpoint.messages([user("SAY-HELLO")], **bound("tokens", 1))
-            self.assertEqual(response.stop_reason, "end_turn", response.error)
-            (limit,) = [m["max_mcp_output_tokens"] for m in endpoint.sent() if m.get("type") == "environment"]
-        # Claude Code takes this limit, not the declared size, for a result with an image in it.
-        self.assertEqual(limit, "500000")
 
     def test_large_user_attached_and_tool_result_images_cross_endpoint_and_real_mcp_bridge(self) -> None:
         large_png = base64.b64encode(

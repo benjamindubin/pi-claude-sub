@@ -88,11 +88,9 @@ The `subscription-usage` event and the shared usage files are contracts with oth
 
 ## Tool results
 
-The bridge passes on a tool result as Pi sends it. Pi decides how much of a result that is. Claude Code on its own saves a result over 50,000 characters to a file and gives Claude a short preview. So the bridge declares 500,000 characters for every tool, the highest Claude Code takes, in the tool's `anthropic/maxResultSizeChars` metadata.
+Claude Code saves a long tool result to a file and gives Claude the file's path and a preview of the first 2 KB. Claude then reads the file with a tool that Pi offers. On its own, Claude Code does this above 50,000 characters. Pi shortens the output of its shell and read tools to 51,200 bytes, so a result that Pi had just shortened could be cut a second time.
 
-Claude Code measures a result that holds an image in tokens instead, with a default limit of 25,000. The bridge raises that limit with `MAX_MCP_OUTPUT_TOKENS=500000`. Claude Code cuts such a result only above 500,000 tokens, and marks the cut.
-
-A result of text alone that is longer than 500,000 characters doesn't reach Claude whole. Claude Code saves it to a file and gives Claude the file's path and a preview of the first 2 KB. Claude can read the file only with a tool that Pi offers. The endpoint removes the file when the conversation's Claude Code process ends.
+The bridge declares 60,000 characters for every tool, in the tool's `anthropic/maxResultSizeChars` metadata. What Pi has shortened reaches Claude whole, and a larger result still goes to a file. The endpoint removes the file when the conversation's Claude Code process ends.
 
 ## At a limit
 
