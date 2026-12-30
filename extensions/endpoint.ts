@@ -366,14 +366,14 @@ async function desktopSignInNeeded(): Promise<boolean> {
 
 /** An answer about the login Keychain, younger than this, holds for the whole Pi process. */
 const KEYCHAIN_ANSWER_MS = 10 * 60_000;
-// Under one name in every bridge, so the bridges in one Pi share an answer, also across a new conversation.
-const KEYCHAIN_ANSWER = Symbol.for("pi-bridges.login-keychain-locked");
+// This package's own, kept in the process because Pi loads the extension again for a new conversation.
+const KEYCHAIN_ANSWER = Symbol.for(`${PACKAGE}.login-keychain-locked`);
 
 /**
  * Whether only the desktop session can use the CLI's sign-in: it has no sign-in file, and macOS will not open the login
  * Keychain here, as over SSH. Each refused question makes the Keychain service open a password prompt that nobody can
- * answer, and hundreds of them in a minute came before crashes of that service. So a Pi process asks once and keeps the
- * answer for KEYCHAIN_ANSWER_MS.
+ * answer, and hundreds of them in a minute came before crashes of that service. So this package asks once for each Pi
+ * process and keeps the answer for KEYCHAIN_ANSWER_MS.
  */
 export async function signInOnlyOnDesktop(): Promise<boolean> {
   if (process.platform !== "darwin" || signInFile()) return false;

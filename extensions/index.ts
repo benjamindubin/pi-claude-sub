@@ -486,12 +486,12 @@ export function usageFresh(cached: Json | null): boolean {
 /** The subscription's usage: the cached reading when it is fresh, else a new one (`endpoint.py usage`). One Pi
  * process reads at a time; the others use its result. A Pi that may not own the endpoint (`notOwner`) uses the cached
  * reading however old: a new one takes a lock in the state folder and runs the CLI, which signs in. So does a Pi that
- * cannot open the login Keychain (`signInOnlyOnDesktop`), when there is a cached reading: the background service in the
- * desktop session keeps it current. */
+ * cannot open the login Keychain (`keepsSaved`), when there is a cached reading and `force` is off: the background
+ * service in the desktop session keeps it current. */
 export async function readUsage(force = false): Promise<Json | null> {
   const cached = readCachedUsage();
   if (!force && cached && usageFresh(cached)) return cached;
-  if (notOwner() || (cached && (await signInOnlyOnDesktop()))) return cached;
+  if (notOwner() || (!force && cached && (await keepsSaved()))) return cached;
   mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   if (!takeLock(USAGE_LOCK)) return cached;
   try {
@@ -866,6 +866,21 @@ function loginExpiryLeadDays(): number {
   return DEFAULT_LOGIN_EXPIRY_WARN_DAYS;
 }
 
+/** Whether a Pi that cannot open the login Keychain asks the CLI for models and usage all the same: the settings file's
+ * `askLockedKeychain`, else no. */
+function asksLockedKeychain(): boolean {
+  try {
+    return JSON.parse(readFileSync(settingsPath(), "utf8"))?.askLockedKeychain === true;
+  } catch {
+    return false; // No settings file: the default.
+  }
+}
+
+/** Whether this Pi keeps the saved model list and usage instead of asking the CLI, which would ask a Keychain that
+ * cannot be opened here. */
+const keepsSaved = async (): Promise<boolean> => !asksLockedKeychain() && (await signInOnlyOnDesktop());
+const TOLD_KEEPS_SAVED = Symbol.for(`${PACKAGE}.told-keeps-saved`);
+
 /** Whether the docs trim is on: `<ENV>_DOCS_TRIM` (1 or 0), else the settings file, else on. */
 export function docsTrim(): boolean {
   const forced = env("DOCS_TRIM");
@@ -1083,7 +1098,7 @@ export default function (pi: ExtensionAPI): void {
   // calls share the one running, and `refreshModels` reuses an answer (or a failure) younger than REFRESH_REUSE_MS.
   // Discovery asks afresh, sharing only a running call. A Pi that may not own the endpoint (`notOwner`) never asks:
   // the command runs the CLI, which signs in and writes the saved list, so that Pi offers the saved list. Neither does
-  // a Pi that cannot open the login Keychain (`signInOnlyOnDesktop`), while it has a list to offer.
+  // a Pi that cannot open the login Keychain (`keepsSaved`), while it has a list to offer.
   let refreshing: Promise<Json | null> | null = null;
   let lastRefresh: { at: number; record: Json | null } | null = null;
   const refreshList = (reuse: boolean): Promise<Json | null> => {
@@ -1091,7 +1106,7 @@ export default function (pi: ExtensionAPI): void {
     if (reuse && lastRefresh && Date.now() - lastRefresh.at < REFRESH_REUSE_MS)
       return Promise.resolve(lastRefresh.record);
     const ask = async () => {
-      if (offered.length && (await signInOnlyOnDesktop())) return null;
+      if (offered.length && (await keepsSaved())) return null;
       return modelsRecord(await endpointCommand(["models", "--refresh"], REFRESH_TIMEOUT_MS));
     };
     refreshing ??= ask()
@@ -1334,8 +1349,17 @@ export default function (pi: ExtensionAPI): void {
       }
     })();
   };
+  /** Says once in a Pi process, where a person can see it, that saved figures are shown, and which setting changes it. */
+  const tellKeepsSaved = async (ctx: any) => {
+    if (ctx?.hasUI === false || typeof ctx?.ui?.notify !== "function" || notOwner() || !offered.length) return;
+    const told = globalThis as Record<symbol, boolean | undefined>;
+    if (told[TOLD_KEEPS_SAVED] || !(await keepsSaved()) || told[TOLD_KEEPS_SAVED] || stopped) return;
+    told[TOLD_KEEPS_SAVED] = true;
+    ctx.ui.notify(formatMessage("keepsSavedKeychainLocked", { package: PACKAGE, file: settingsPath() }), "info");
+  };
   pi.on("session_start", (event: any, ctx: any) => {
     stopped = false;
+    void tellKeepsSaved(ctx).catch(() => {});
     sessions.add(ctx.sessionManager.getSessionId());
     if (!discoveryTimer) {
       void discover();
