@@ -1746,6 +1746,44 @@ class DependencyInstallTest(ServiceFixture):
         self.assertFalse((self.world / "cut").exists(), "no open turn was cut off")
         self.assertEqual(done.returncode, 0, out)
 
+    def test_a_changed_lock_keeps_the_service_file_when_setup_runs_from_another_shell(self) -> None:
+        # The service holds PATH, LANG and TMPDIR of the shell that installed it. They differ from shell to shell, and
+        # the file goes back as it was, not with the values of the shell that runs the update.
+        pin_another_dependency(self.package)
+        calls = self.service_calls()
+        self.arrange(Row("service", "same", "matching", "this", "ends"))
+        (self.world / "stale-code").write_text(provider_core.code_digest(self.package))
+        before = self.plist.read_bytes()
+        old_job = json.loads((self.world / "loaded.json").read_text())["pid"]
+        other_temp = self.home / "other-temp"
+        other_temp.mkdir()
+        self.env["PATH"] += f"{os.pathsep}{self.home / 'other-bin'}"
+        self.env["LANG"] = "xx_XX.UTF-8"
+        self.env["TMPDIR"] = str(other_temp)
+        done = self.setup(self.port)
+        out = done.stdout + done.stderr
+        self.assertEqual(calls.read_text().splitlines() if calls.exists() else [], ["ci while unloaded"], out)
+        self.assertEqual(self.plist.read_bytes(), before, out)
+        self.assertNotEqual(json.loads((self.world / "loaded.json").read_text())["pid"], old_job, out)
+        self.assertFalse((self.world / "cut").exists(), "no open turn was cut off")
+        self.assertEqual(done.returncode, 0, out)
+
+    def test_a_changed_lock_refuses_a_service_that_lacks_a_variable_of_this_package(self) -> None:
+        # Unlike PATH, a variable of this package is a choice for the endpoint, so setup leaves it to the user.
+        pin_another_dependency(self.package)
+        calls = self.npm_calls()
+        self.arrange(Row("service", "same", "matching", "this", "none"))
+        before = self.plist.read_bytes()
+        loaded = (self.world / "loaded.json").read_text()
+        self.env[f"{ENV_PREFIX}_EXAMPLE"] = "1"
+        done = self.setup(self.port)
+        out = done.stdout + done.stderr
+        self.assertNotEqual(done.returncode, 0, out)
+        self.assertFalse(calls.exists(), out)
+        self.assertIn("--revert-service", out)
+        self.assertEqual(self.plist.read_bytes(), before, out)
+        self.assertEqual((self.world / "loaded.json").read_text(), loaded, "the service stays loaded")
+
     def test_a_failed_npm_ci_loads_the_service_again_and_setup_fails(self) -> None:
         pin_another_dependency(self.package)
         calls = self.service_calls(status=1)
