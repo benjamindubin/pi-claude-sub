@@ -3,12 +3,19 @@ A fake API on this machine stands in for the model, so no sign-in is used and no
 
 from __future__ import annotations
 
+import sys
 import threading
 import unittest
+from pathlib import Path
 
 from tests.core.support import user
 from tests.installed.test_claude_installed import PRESENT, SDK
-from tests.installed.test_tool_result_cleanup import MODEL, TOOLS, FixtureAPI, SpillEndpoint, claude_connector
+from tests.installed.test_tool_result_cleanup import MODEL, TOOLS, FixtureAPI, SpillEndpoint
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "endpoint"))
+
+import claude_connector  # noqa: E402
 
 
 def text_of(length: int) -> str:
