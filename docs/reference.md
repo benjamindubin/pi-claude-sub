@@ -86,6 +86,14 @@ Neither writer creates the parent state folder. Both replace pool files atomical
 
 The `subscription-usage` event and the shared usage files are contracts with other packages: [For package authors](for-package-authors.md) describes both.
 
+## Tool results
+
+The bridge passes on a tool result as Pi sends it. Pi decides how much of a result that is. Claude Code on its own saves a result over 50,000 characters to a file and gives Claude a short preview. So the bridge declares 500,000 characters for every tool, the highest Claude Code takes, in the tool's `anthropic/maxResultSizeChars` metadata.
+
+Claude Code measures a result that holds an image in tokens instead, with a default limit of 25,000. The bridge raises that limit with `MAX_MCP_OUTPUT_TOKENS=500000`. Claude Code cuts such a result only above 500,000 tokens, and marks the cut.
+
+A result of text alone that is longer than 500,000 characters doesn't reach Claude whole. Claude Code saves it to a file and gives Claude the file's path and a preview of the first 2 KB. Claude can read the file only with a tool that Pi offers. The endpoint removes the file when the conversation's Claude Code process ends.
+
 ## At a limit
 
 When Claude Code refuses a request because a limit of your plan is used up, the bridge ends the turn with an error. Pi does not retry it. The message says which limit, when it resets if Claude Code says, what became of usage credits, and then Claude Code's own words with credentials removed. For example:
@@ -198,7 +206,7 @@ When no endpoint answers and `holders.json` still lists windows, as after a star
 
 The bridge ends a conversation's Claude Code process when you switch to a model outside this bridge, compact, close the session, or quit Pi. A switch counts when the model you leave is one of this bridge's or a router's model that sent the conversation to this bridge. When you switch between this bridge's models, the next request replaces the process. When Pi ends without saying so, for example after Ctrl-C in a headless run, the endpoint ends the process within about a minute.
 
-The endpoint reserves a private directory under `~/.claude/projects/` for each bridge session that offers tools. Claude Code can write long tool results there even though session persistence is off. After Claude Code stops, the endpoint removes the directory it created, even if the worker and Claude Code were killed.
+The endpoint reserves a private directory under `~/.claude/projects/` for each bridge session that offers tools. Claude Code writes [tool results that are too long](#tool-results) there even though session persistence is off. After Claude Code stops, the endpoint removes the directory it created, even if the worker and Claude Code were killed.
 
 If Claude Code still holds the directory open when the session closes, cleanup waits for it in the background. At startup, an endpoint removes abandoned directories that carry the bridge's marker. It skips directories still held open by a running endpoint, worker, or Claude Code process. A later startup can remove a skipped directory after those processes stop. The endpoint does not remove unmarked project directories or change Claude Code's settings or sign-in.
 
