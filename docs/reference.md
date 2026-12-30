@@ -255,7 +255,9 @@ SIGTERM drains every worker and stops the service after the last worker exits. S
 
 While the service runs, it also refreshes plan usage every `usageRefreshSeconds` seconds (default 900, disabled with `0`). Each refresh takes `usage.lock` without blocking a reader already holding it, skips the probe when `usage.json` is still fresh, updates `usage.json` while keeping the last available reading on failure, and writes the shared usage files when the sandbox state folder exists. A service that started without login Keychain access skips background refreshes.
 
-A Pi that cannot open the login Keychain, as over SSH, asks Claude Code for neither the model list nor the usage while it has saved ones. It offers the saved list and shows the saved reading, which the service keeps current. Each refused Keychain request makes macOS open a password prompt that nobody can answer, and bursts of them came before crashes of the Keychain service. The Pi process asks `security show-keychain-info` once and keeps the answer for 10 minutes, for every bridge in it and across new conversations. With a usable sign-in file, or with nothing saved yet, it asks as usual.
+A Pi that cannot open the login Keychain, as over SSH, asks Claude Code for neither the model list nor the usage while it has saved ones. It offers the saved list and shows the saved reading, which the service keeps current. Each refused Keychain request makes macOS open a password prompt that nobody can answer, and bursts of them came before crashes of the Keychain service.
+
+To know this, the Pi process asks `security show-keychain-info` once. It keeps the answer for 10 minutes, for every bridge in it and across new conversations. With a usable sign-in file, or with nothing saved yet, it asks as usual.
 
 When a Pi process exits normally while it holds `usage.lock`, for example in the middle of its own usage read, it removes the lock. A lock left by a holder that no longer runs, such as a Pi that was killed, is stale: the next background refresh removes it and takes the lock on its first attempt.
 
