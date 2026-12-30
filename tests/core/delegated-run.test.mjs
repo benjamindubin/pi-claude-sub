@@ -11,7 +11,7 @@ import { createServer } from "node:http";
 import { connect, createServer as createNetServer } from "node:net";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { listMatchingPids, tempDir } from "./temp-dir.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -52,12 +52,14 @@ delete process.env.PI_DELEGATED_RUN;
 // A saved model list and a usage reading, as an endpoint outside the run left them; and a sandbox state folder, so an
 // extension that writes usage files would write them.
 mkdirSync(join(state, "catalog"), { recursive: true });
+// A saved model this package serves: one of a family that bridge.json does not name counts as nothing saved.
+const SAVED_MODEL = `${CONFIG.modelFamilies?.[0] ?? "model"}-a`;
 writeFileSync(
   join(state, "catalog", `${PROVIDER}.json`),
   JSON.stringify({
     schema: `${CONFIG.schemaPrefix}.catalog.v1`,
     provider: PROVIDER,
-    models: [{ id: "model-a", name: "model-a", contextWindow: 100_000, maxTokens: 1000 }],
+    models: [{ id: SAVED_MODEL, name: SAVED_MODEL, contextWindow: 100_000, maxTokens: 1000 }],
   }),
 );
 const reading = { provider: PROVIDER, status: "available", observedAt: Date.now() - 3_600_000, rows: [] };
@@ -117,24 +119,41 @@ async function runningEndpoint(identity = mine, status = {}, afterStatus = () =>
 const runner = join(home, "runner.mjs");
 writeFileSync(
   runner,
-  `const ext = await import(${JSON.stringify(join(root, "extensions", "index.ts"))});
-const handlers = {};
+  `import { registerHooks } from "node:module";
+// As Pi does for a new conversation, "fresh" loads every file of the extension again.
+registerHooks({
+  resolve(specifier, context, next) {
+    const found = next(specifier, context);
+    const again = context.parentURL?.endsWith("?fresh") && found.url.includes("/extensions/");
+    return again && !found.url.includes("?") ? { ...found, url: found.url + "?fresh" } : found;
+  },
+});
+const file = ${JSON.stringify(pathToFileURL(join(root, "extensions", "index.ts")).href)};
+let ext = await import(file);
+let handlers = {};
 let models = [];
 const notices = [];
-ext.default({
-  on: (name, handler) => { handlers[name] = handler; },
-  registerProvider: (_name, provider) => { models = provider.models.map(({ id }) => id); },
-  registerCommand: () => {},
-  events: { on: () => () => {}, emit: () => {} },
-});
+const load = () => {
+  handlers = {};
+  ext.default({
+    on: (name, handler) => { handlers[name] = handler; },
+    registerProvider: (_name, provider) => { models = provider.models.map(({ id }) => id); },
+    registerCommand: () => {},
+    events: { on: () => () => {}, emit: () => {} },
+  });
+};
+load();
 const ctx = {
   sessionManager: { getSessionId: () => "s1", getBranch: () => [], getEntries: () => [] },
-  model: { provider: ${JSON.stringify(PROVIDER)}, id: "model-a" },
+  model: { provider: ${JSON.stringify(PROVIDER)}, id: ${JSON.stringify(SAVED_MODEL)} },
   ui: { setStatus: () => {}, notify: (text) => { notices.push(text); } },
 };
 handlers.session_start({}, ctx);
-// A new conversation in the same process.
+// The first conversation's questions have time to end. Then a new conversation in the same process.
+await new Promise((resolve) => setTimeout(resolve, 300));
 await handlers.session_shutdown({ reason: "new" });
+ext = await import(file + "?fresh");
+load();
 handlers.session_start({ reason: "new" }, ctx);
 let result;
 try {
@@ -412,7 +431,7 @@ test("a Pi that cannot open the login Keychain keeps the saved list and usage, a
   assert.equal(run.parsed.pid, 4242, JSON.stringify(run.parsed));
   assert.equal(callsMade(), "", "no model-list refresh and no usage reading, which would ask the Keychain again");
   assert.equal(run.parsed.usageObservedAt, reading.observedAt, "the saved reading is used");
-  assert.deepEqual(run.parsed.models, ["model-a"], "the saved model stays offered in the new conversation");
+  assert.deepEqual(run.parsed.models, [SAVED_MODEL], "the saved model stays offered in the new conversation");
   assert.equal(run.parsed.notices.length, 1, "one notice for the whole process");
   assert.match(run.parsed.notices[0], /askLockedKeychain/, "it names the setting");
   assert.doesNotMatch(run.parsed.notices[0], /\{\w+\}/, "every field is filled in");
@@ -453,9 +472,39 @@ test("a Pi that cannot open the login Keychain still asks for a list and a readi
   t.after(() => endpoint.close());
   const empty = join(tempDir("bridge-no-saved-", t), "state");
   mkdirSync(empty, { recursive: true });
-  await runExtension({ ...lockedKeychain(t).env, [`${ENV}_STATE_DIR`]: empty });
+  await runExtension({ ...lockedKeychain(t).env, [`${ENV}_STATE_DIR`]: empty, BRIDGE_TEST_UNFORCED: "1" });
   assert.match(callsMade(), /models --refresh/);
   assert.match(callsMade(), /usage/);
+});
+
+test("with a saved usage reading and no saved list, a Pi that cannot open the login Keychain says so too", {
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  fresh(t);
+  const endpoint = await runningEndpoint();
+  t.after(() => endpoint.close());
+  const partial = join(tempDir("bridge-usage-only-", t), "state");
+  mkdirSync(partial, { recursive: true });
+  writeFileSync(join(partial, "usage.json"), JSON.stringify(reading));
+  const run = await runExtension({
+    ...lockedKeychain(t).env,
+    [`${ENV}_STATE_DIR`]: partial,
+    BRIDGE_TEST_UNFORCED: "1",
+  });
+  assert.doesNotMatch(callsMade(), /usage/);
+  assert.equal(run.parsed.notices.length, 1, JSON.stringify(run.parsed));
+});
+
+test("without a program of its own to ask, the bridge asks through its own question and never runs security", {
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  // An empty file is no Keychain, so macOS answers with an error code, and nothing real is asked.
+  const { env } = lockedKeychain(t);
+  const state = await import(`../../extensions/endpoint.ts`).then(({ keychainState }) =>
+    keychainState({ HOME: env.HOME, PATH: "/usr/bin:/bin" }),
+  );
+  assert.equal(state.state, "unknown", JSON.stringify(state));
+  assert.match(state.said, /SecKeychainGetStatus/);
 });
 
 // A sandbox that refuses writes to the state folder, as an operating-system sandbox around a delegated run does,

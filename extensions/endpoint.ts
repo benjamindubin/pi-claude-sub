@@ -312,8 +312,8 @@ function loginKeychain(environment: Record<string, string | undefined> = process
 }
 
 /**
- * Whether this session can use the login Keychain, by `security show-keychain-info` (`<ENV>_SECURITY`, else
- * /usr/bin/security), which reads the Keychain's settings and fails when it cannot without asking. "none" when there is
+ * Whether this session can use the login Keychain, by endpoint/core/keychain_question.py, which opens no password
+ * prompt, or by the program `<ENV>_SECURITY` names, asked as `security show-keychain-info`. "none" when there is
  * no login Keychain file (or not macOS), so it is not asked; "usable" when it answers; "locked" when macOS refuses to
  * ask (errSecInteractionNotAllowed, -25308, "User interaction is not allowed"), as for a locked Keychain over SSH;
  * "unknown" with what it said otherwise.
@@ -327,11 +327,21 @@ function keychainAnswer(ok: boolean, stdout: string, stderr: string, fallback: s
   return { state: "unknown", said };
 }
 
+/** The program and arguments that ask about the Keychain in `file`. */
+function keychainQuestion(file: string, environment: Record<string, string | undefined>): [string, string[]] {
+  const ask = ["show-keychain-info", file];
+  const named = environment[`${ENV}_SECURITY`];
+  return named
+    ? [named, ask]
+    : [systemPython, ["-I", "-B", join(ROOT, "endpoint", "core", "keychain_question.py"), ...ask]];
+}
+
 export function keychainState(environment: Record<string, string | undefined> = process.env): KeychainState {
   if (process.platform !== "darwin") return { state: "none" };
   const file = loginKeychain(environment);
   if (!existsSync(file)) return { state: "none" };
-  const out = spawnSync(environment[`${ENV}_SECURITY`] || "/usr/bin/security", ["show-keychain-info", file], {
+  const [program, args] = keychainQuestion(file, environment);
+  const out = spawnSync(program, args, {
     encoding: "utf8",
     env: environment,
     timeout: 5_000,
@@ -350,14 +360,10 @@ async function desktopSignInNeeded(): Promise<boolean> {
   if (!existsSync(file)) return false;
   return await new Promise((resolve) => {
     try {
-      execFile(
-        env("SECURITY") ?? "/usr/bin/security",
-        ["show-keychain-info", file],
-        { timeout: 5_000 },
-        (error, out, err) => {
-          resolve(keychainAnswer(!error, out, err, error?.message ?? "").state === "locked");
-        },
-      );
+      const [program, args] = keychainQuestion(file, process.env);
+      execFile(program, args, { timeout: 5_000 }, (error, out, err) => {
+        resolve(keychainAnswer(!error, out, err, error?.message ?? "").state === "locked");
+      });
     } catch {
       resolve(false);
     }
@@ -371,9 +377,9 @@ const KEYCHAIN_ANSWER = Symbol.for(`${PACKAGE}.login-keychain-locked`);
 
 /**
  * Whether only the desktop session can use the CLI's sign-in: it has no sign-in file, and macOS will not open the login
- * Keychain here, as over SSH. Each refused question makes the Keychain service open a password prompt that nobody can
- * answer, and hundreds of them in a minute came before crashes of that service. So this package asks once for each Pi
- * process and keeps the answer for KEYCHAIN_ANSWER_MS.
+ * Keychain here, as over SSH. There each question of the CLI makes the Keychain service open a password prompt that
+ * nobody can answer, and hundreds of them in a minute came before crashes of that service. The answer holds for the Pi
+ * process, also in a new conversation, for KEYCHAIN_ANSWER_MS; then this package asks again.
  */
 export async function signInOnlyOnDesktop(): Promise<boolean> {
   if (process.platform !== "darwin" || signInFile()) return false;
@@ -417,7 +423,7 @@ export function signInFile(environment: Record<string, string | undefined> = pro
 }
 
 /** Whether the CLI's sign-in cannot be read in this session: no sign-in file it reads without the Keychain, and a
- * login Keychain macOS will not open here (as over SSH). Asks `security` only when there is no such file. */
+ * login Keychain macOS will not open here (as over SSH). Asks about the Keychain only when there is no such file. */
 export function signInUnreadableHere(environment: Record<string, string | undefined> = process.env): boolean {
   return !signInFile(environment) && keychainState(environment).state === "locked";
 }

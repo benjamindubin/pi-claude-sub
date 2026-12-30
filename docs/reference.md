@@ -362,7 +362,7 @@ On macOS, an on-demand start runs the endpoint in your desktop session, launchd'
 - Nothing answers on the port. An endpoint this Pi may not use has first been asked to drain and has stopped answering there. It can still be finishing held turns.
 - This checkout's LaunchAgent is not loaded. When it is, the start waits for the service and loads no desktop job.
 - No sign-in file is usable. [The sign-in check](#the-sign-in-check) says which files count, and one counts only when it is readable and not empty.
-- `security show-keychain-info` says the login Keychain is locked in the calling session, as over SSH.
+- macOS says the login Keychain is locked in the calling session, as over SSH.
 
 In any other case, a start that has to launch a new endpoint launches it in the calling session. A Pi window's start and `script/setup --start-endpoint` choose the same way. A delegated Pi never starts an endpoint. `script/setup --start-endpoint` ignores the delegated-run marker, so it chooses this way in a delegated run too.
 
@@ -395,7 +395,7 @@ A Pi that cannot open the login Keychain, as over SSH, uses the saved model list
 
 The background service refreshes the usage reading, by default every 15 minutes. The model list is refreshed by the next Pi that can open the Keychain, and by `script/setup` in such a session. The Pi window says once that it shows saved figures.
 
-To find out, the bridge asks `security show-keychain-info` once for each Pi process. It keeps the answer for 10 minutes, also in a new conversation, so an unlocked Keychain can be noticed up to 10 minutes late. The bridge asks Claude Code as usual when a sign-in file is usable, when nothing is saved yet, or when the setting [`askLockedKeychain`](settings.md#the-settings-file) is `true`.
+To find out, the bridge asks macOS for the Keychain's state, which opens no prompt. A Pi process keeps the answer for 10 minutes, also in a new conversation, and then asks again without a restart. So it can notice an unlocked Keychain up to 10 minutes late. The bridge asks Claude Code as usual when a sign-in file is usable, when nothing is saved yet, or when the setting [`askLockedKeychain`](settings.md#the-settings-file) is `true`.
 
 ## The sign-in check
 
@@ -405,15 +405,15 @@ On macOS, the bridge reads Claude Code's sign-in item in the login Keychain to l
 
 It says Claude Code is not signed in to a subscription the bridge can use, or the sign-in in that file could not be used. It gives Claude Code's reason and says the Keychain is not needed for that sign-in. Setup cannot tell whether the sign-in in the file still works.
 
-A missing, empty or unreadable file tells setup nothing. Then, when `~/Library/Keychains/login.keychain-db` exists, setup runs `security show-keychain-info` on that file to learn whether this session can open the login Keychain:
+A missing, empty or unreadable file tells setup nothing. Then, when `~/Library/Keychains/login.keychain-db` exists, setup asks macOS for the Keychain's state to learn whether this session can open it:
 
-| `security` answers | `--check` says |
+| macOS answers | `--check` says |
 |---|---|
-| It opens the Keychain (exit 0) | Claude Code is not signed in to a subscription the bridge can use, with Claude Code's reason |
-| `User interaction is not allowed` (code -25308) | The sign-in could not be read because the login Keychain is locked in this session, as over SSH. It does not mean Claude Code is signed out |
-| Anything else | Claude Code is not signed in, or its sign-in could not be read from the login Keychain, with what `security` said |
+| The Keychain is open | Claude Code is not signed in to a subscription the bridge can use, with Claude Code's reason |
+| The Keychain is locked | The sign-in could not be read because the login Keychain is locked in this session, as over SSH. It does not mean Claude Code is signed out |
+| Anything else | Claude Code is not signed in, or its sign-in could not be read from the login Keychain, with the answer |
 
-The last two also say that a check run in a desktop session of the signed-in user will tell. Without a login Keychain file, setup does not run `security`.
+The last two also say that a check run in a desktop session of the signed-in user will tell. Without a login Keychain file, setup does not ask.
 
 Without a terminal, as when an install runs setup over SSH, the locked case is a note and fails nothing, since it says nothing about the sign-in. Every other check still decides the result. In a terminal it still fails the check.
 

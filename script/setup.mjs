@@ -840,7 +840,7 @@ function signInFailure(detail, rerun, loginEnded) {
     };
   if (keychain.state === "unknown")
     return said(
-      `${CLI} is not signed in to a subscription the bridge can use, or its sign-in could not be read from the login Keychain in this session (security show-keychain-info said: ${keychain.said.slice(0, 300)}). ${CLI} said: ${detail}. ${where}`,
+      `${CLI} is not signed in to a subscription the bridge can use, or its sign-in could not be read from the login Keychain in this session (the question whether it is open gave: ${keychain.said.slice(0, 300)}). ${CLI} said: ${detail}. ${where}`,
     );
   return said(`${CLI} is not signed in to a subscription the bridge can use: ${detail}`);
 }

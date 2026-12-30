@@ -4737,11 +4737,21 @@ def security_program() -> Path | None:
     return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
 
 
-def _keychain_info_locked(program: Path, keychain: Path) -> bool:
+def keychain_question() -> list[str] | None:
+    """The program that says whether a Keychain is open, asked as `security show-keychain-info`: the one that
+    `<ENV_PREFIX>_SECURITY` names, else keychain_question.py, which opens no password prompt. None when the named one
+    cannot run."""
+    if not os.environ.get(f"{ENV_PREFIX}_SECURITY"):
+        return [sys.executable, "-I", "-B", str(Path(__file__).with_name("keychain_question.py"))]
+    program = security_program()
+    return None if program is None else [str(program)]
+
+
+def _keychain_info_locked(question: list[str], keychain: Path) -> bool:
     try:
-        # The checked security executable, with fixed arguments and no shell.
+        # This package's own program or the checked one a setting names, with fixed arguments and no shell.
         out = subprocess.run(  # noqa: S603  # nosec B603
-            [str(program), "show-keychain-info", str(keychain)],
+            [*question, "show-keychain-info", str(keychain)],
             capture_output=True,
             text=True,
             timeout=5,
@@ -4758,9 +4768,9 @@ def _keychain_info_locked(program: Path, keychain: Path) -> bool:
 def sign_in_keychain_locked(*, fixture_mode: bool = False) -> bool:
     """Whether this macOS process cannot open the login Keychain without user interaction (as over SSH).
 
-    In fixture mode, `security` is asked only when `<ENV_PREFIX>_SECURITY` is explicitly set, so tests that do not
-    exercise Keychain state never invoke the system tool. When the CLI has a readable sign-in file outside the
-    Keychain, `security` is not asked and the result is False.
+    In fixture mode, the Keychain is asked about only when `<ENV_PREFIX>_SECURITY` is explicitly set, so tests that do
+    not exercise Keychain state never ask macOS. When the CLI has a readable sign-in file outside the Keychain, nothing
+    is asked and the result is False.
     """
     if sys.platform != "darwin":
         return False
@@ -4771,10 +4781,10 @@ def sign_in_keychain_locked(*, fixture_mode: bool = False) -> bool:
     keychain = Path.home() / "Library" / "Keychains" / "login.keychain-db"
     if not keychain.exists():
         return False
-    program = security_program()
-    if program is None:
+    question = keychain_question()
+    if question is None:
         return False
-    return _keychain_info_locked(program, keychain)
+    return _keychain_info_locked(question, keychain)
 
 
 # ── The endpoint ──────────────────────────────────────────────────────────────────────────
