@@ -39,8 +39,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir "$scratch/tmp"
 for pack in default secrets command-injection; do
-  curl -fsSL -o "$scratch/$pack.yml" "https://semgrep.dev/c/p/$pack" 2>/dev/null ||
-    skip "its rule packs did not download"
+  reason=$(curl -fsSL -o "$scratch/$pack.yml" "https://semgrep.dev/c/p/$pack" 2>&1) ||
+    skip "its rule packs did not download ($pack: $reason)"
 done
 
 # Without --no-rewrite-rule-ids, the folder of a downloaded pack stands before each rule's name. A nosemgrep comment
