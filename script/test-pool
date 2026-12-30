@@ -24,7 +24,7 @@ import tempfile
 import time
 import traceback
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set, TextIO, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, TextIO, Tuple
 
 SELF_PATH = os.path.abspath(__file__)
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(SELF_PATH), ".."))
@@ -66,6 +66,9 @@ MESSAGES: Dict[str, str] = {
     "test_pool_job_skipped_check": "     {name}: {line}",
     "test_pool_skipped_test": "skipped test: {test} ({reason})",
     "test_pool_skipped_no_reason": "no reason given",
+    "test_pool_parts_slots": "     {name}: parts {slots} at a time",
+    "test_pool_part": "     {name}: part {seconds}s {part}",
+    "test_pool_parts_ignored": "     {name}: ignored line {number} of TEST_PARTS_FILE, which is not a part, slots or skipped line: {line}",
     "test_pool_job_fail": "FAIL {seconds}s {name} ({outcome})",
     "test_pool_job_output_header": "=== {name} failed ({outcome}) in {seconds}s ===",
     "test_pool_leftovers_files": "Temporary files left by {name} ({outcome}): {files}",
@@ -252,11 +255,6 @@ _POOL_SKIP_RE = re.compile(r"^ {5}(\S.*: skipped test: .+)$")
 def skipped_tests(kind: str, output: str) -> List[str]:
     """One line for each test that a job skipped, with the reason it gave."""
 
-    def named(test: str, reason: str) -> str:
-        return fmt(
-            "test_pool_skipped_test", test=test, reason=" ".join(reason.split()) or fmt("test_pool_skipped_no_reason")
-        )
-
     lines: List[str] = []
     for line in output.splitlines():
         node = _NODE_SKIP_RE.match(line) if kind == "node-test" else None
@@ -264,7 +262,7 @@ def skipped_tests(kind: str, output: str) -> List[str]:
         inner = _POOL_SKIP_RE.match(line) if kind == "command" else None
         if node:
             # Node says SKIP in the reason's place when there is none.
-            lines.append(named(node.group(1), "" if node.group(2) == "SKIP" else node.group(2)))
+            lines.append(skipped_line(node.group(1), "" if node.group(2) == "SKIP" else node.group(2)))
         elif py:
             try:
                 test, reason = json.loads(py.group(1))
@@ -272,10 +270,105 @@ def skipped_tests(kind: str, output: str) -> List[str]:
                 continue
             # A test can print such a line too.
             if isinstance(test, str) and isinstance(reason, str):
-                lines.append(named(test, reason))
+                lines.append(skipped_line(test, reason))
         elif inner:
             lines.append(inner.group(1))
     return lines
+
+
+class PartsFile(NamedTuple):
+    path: str
+    folder: str
+    ident: Optional[Tuple[int, int]]
+
+
+def make_parts_file() -> Optional[PartsFile]:
+    """The parts file of a command job, in a private folder outside everything the leftover checks read.
+
+    A job whose file cannot be made gets none."""
+    folder = None
+    try:
+        folder = os.path.abspath(tempfile.mkdtemp(prefix="test-parts-"))
+        path = os.path.join(folder, "parts.jsonl")
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        return PartsFile(path, folder, folder_identity(folder))
+    except OSError:
+        if folder is not None:
+            remove_link_safe(folder)
+        return None
+
+
+def not_json(text: str) -> None:
+    raise ValueError(f"not JSON: {text}")
+
+
+def is_number(value: Any, least: float, most: float) -> bool:
+    return type(value) in (int, float) and least <= value <= most
+
+
+def take_parts(file: Optional[PartsFile]) -> Tuple[Dict[str, Any], List[Tuple[int, str]]]:
+    """Read and remove the parts file of a job. Returns what its row in the results gets, and the lines ignored.
+
+    A folder that is not the one made for the job is kept and named."""
+    text = ""
+    if file is not None:
+        try:
+            # Only a plain file is read: reading a pipe left in its place would never end.
+            if os.path.isfile(file.path):
+                with open(file.path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+                    text = fh.read()
+        except OSError:
+            pass
+        if file.ident is not None and folder_identity(file.folder) is not None:
+            report = quarantine_remove(file.folder, file.ident, False, file.folder)
+            if report is not None:
+                write_err(report)
+    parts: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, str]] = []
+    ignored: List[Tuple[int, str]] = []
+    slots: Optional[int] = None
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = raw.strip(" \t\r")
+        if not line:
+            continue
+        try:
+            said = json.loads(line, parse_constant=not_json)
+        except (ValueError, RecursionError):
+            said = None
+        if not isinstance(said, dict):
+            said = {}
+        name, seconds, count = said.get("part"), said.get("seconds"), said.get("slots")
+        test, reason = said.get("skipped"), said.get("reason")
+        if isinstance(name, str) and is_number(seconds, 0, sys.float_info.max):
+            parts.append({"part": name, "seconds": seconds})
+        elif count is not None and is_number(count, 1, 2**53 - 1) and count == int(count):
+            slots = int(count)
+        elif isinstance(test, str) and isinstance(reason, str):
+            skipped.append({"skipped": test, "reason": reason})
+        else:
+            ignored.append((number, line))
+    reported: Dict[str, Any] = {}
+    if parts:
+        reported["parts"] = parts
+    if slots is not None:
+        reported["slots"] = slots
+    if skipped:
+        reported["skipped_tests"] = skipped
+    return reported, ignored
+
+
+def reported_fields(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The keys of a job's row that come from its parts file, as a saved pass holds them."""
+    return {k: record[k] for k in ("parts", "slots", "skipped_tests") if k in record}
+
+
+def one_line(text: str) -> str:
+    """Text from a parts file on one line of output. A lone surrogate, which JSON can name, cannot be printed."""
+    return " ".join(text.encode("utf-16", "surrogatepass").decode("utf-16", "replace").split())
+
+
+def skipped_line(test: str, reason: str) -> str:
+    return fmt("test_pool_skipped_test", test=one_line(test), reason=one_line(reason) or fmt("test_pool_skipped_no_reason"))
 
 
 # ---------------------------------------------------------------------------
@@ -1615,7 +1708,7 @@ class Records:
             return None
         # A strict run fails where a loose one skips for a missing tool, so its pass covers both.
         same_skips = rec["host"] == self.host and rec["require_all"] in (self.require_all, "1")
-        if rec["counts"]["skipped"] > 0 and not same_skips:
+        if (rec["counts"]["skipped"] > 0 or rec.get("skipped_tests")) and not same_skips:
             return None
         return rec
 
@@ -1635,6 +1728,7 @@ class Records:
                 **({} if self.inputs is None else {"inputs": self.inputs}),
                 "require_all": self.require_all,
                 "counts": rec["counters"],
+                **rec["reported"],
                 "duration_ms": round(rec["elapsed_s"] * 1000),
                 "ended_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "host": self.host,
@@ -1980,6 +2074,8 @@ def run_pool() -> int:
     for k in [k for k in base_env if k.startswith("PI_DELEGATED_RUN")]:
         del base_env[k]
     base_env.pop("NODE_TEST_CONTEXT", None)
+    # The file of a runner this run is a job of. Only this run's command jobs get one of their own.
+    base_env.pop("TEST_PARTS_FILE", None)
     # A pool that a job starts saves its own passes only when that job asks it to.
     base_env["TEST_RECORDS_DIR"] = ""
 
@@ -2036,7 +2132,7 @@ def run_pool() -> int:
     def fail_unstarted(job: Dict[str, Any], outcome: str) -> str:
         write_out(fmt("test_pool_job_fail", seconds=fmt_seconds(0), name=job["name"], outcome=outcome))
         rec: Dict[str, Any] = {"job": job, "passed": False, "outcome": outcome, "elapsed_s": 0.0}
-        rec.update(counters=parse_job_counters(""), leftovers=[], leftover_pids=[])
+        rec.update(counters=parse_job_counters(""), reported={}, leftovers=[], leftover_pids=[])
         results[job["name"]] = rec
         ran_list.append(rec)
         if records is not None:
@@ -2066,6 +2162,12 @@ def run_pool() -> int:
             if "TEST_FILES_PER_CORE" not in job["env"]:
                 env.pop("TEST_FILES_PER_CORE", None)
 
+        # The plan can name the variable too, and a path that is not this job's own would mislead it.
+        env.pop("TEST_PARTS_FILE", None)
+        parts_file = make_parts_file() if job["kind"] == "command" else None
+        if parts_file is not None:
+            env["TEST_PARTS_FILE"] = parts_file.path
+
         env_path = os.path.join(job_dir, "env.json")
         try:
             os.makedirs(tmp_dir, mode=0o700, exist_ok=True)
@@ -2079,6 +2181,7 @@ def run_pool() -> int:
             # Something else holds the name, so it is a leftover and not this job's folder.
             if job_dir not in recorded:
                 del job_folder_names[str(idx)]
+            take_parts(parts_file)
             return fail_unstarted(job, f"no job folder: {errno.errorcode.get(err.errno or 0, 'error')}")
 
         quiet_seconds = quiet_limit() if job["kind"] == "node-test" else 0
@@ -2095,6 +2198,7 @@ def run_pool() -> int:
                 close_fds=True,
             )
         except OSError as err:
+            take_parts(parts_file)
             return fail_unstarted(job, f"leader failed: {errno.errorcode.get(err.errno or 0, 'error')}")
         active[job["name"]] = {
             "job": job,
@@ -2102,6 +2206,7 @@ def run_pool() -> int:
             "effective_slots": effective_slots,
             "tmp_dir": tmp_dir,
             "log_path": log_path,
+            "parts_file": parts_file,
             "quiet_seconds": quiet_seconds,
             "start_s": time.monotonic(),
             "leader_out": b"",
@@ -2195,6 +2300,19 @@ def run_pool() -> int:
         if job["kind"] == "unittest":
             repeats.extend(repeat_lines(plain))
         counters = parse_job_counters(plain)
+        reported, ignored = take_parts(info["parts_file"])
+        part_lines = [
+            fmt("test_pool_part", name=jname, seconds=fmt_seconds(p["seconds"]), part=one_line(p["part"]))
+            for p in sorted(reported.get("parts", []), key=lambda p: p["seconds"], reverse=True)
+        ]
+        if part_lines and "slots" in reported:
+            part_lines.insert(0, fmt("test_pool_parts_slots", name=jname, slots=reported["slots"]))
+        from_file = [skipped_line(s["skipped"], s["reason"]) for s in reported.get("skipped_tests", [])]
+        bad_lines = [fmt("test_pool_parts_ignored", name=jname, number=n, line=text) for n, text in ignored]
+
+        def under(line: str) -> str:
+            return fmt("test_pool_job_skipped_check", name=jname, line=line)
+
         leftovers = list_relative_entries(info["tmp_dir"])
         quiet = parsed is not None and parsed.get("quiet") is True
         raw_outcome = "leader failed" if report_missing else format_raw_outcome(code, sig)
@@ -2228,10 +2346,13 @@ def run_pool() -> int:
         ]
         if passed:
             write_out(fmt("test_pool_job_ok", seconds=sec, name=jname))
-            for line in skipped_checks + skipped_tests(job["kind"], plain):
-                write_out(fmt("test_pool_job_skipped_check", name=jname, line=line))
+            skips = skipped_tests(job["kind"], plain) + from_file
+            for line in part_lines + [under(x) for x in skips + skipped_checks] + bad_lines:
+                write_out(line)
         else:
             write_out(fmt("test_pool_job_fail", seconds=sec, name=jname, outcome=outcome))
+            for line in part_lines + [under(x) for x in from_file] + bad_lines:
+                write_out(line)
             if output:
                 write_out(fmt("test_pool_job_output_header", name=jname, outcome=outcome, seconds=sec))
                 write_out(output[:-1] if output.endswith("\n") else output)
@@ -2252,6 +2373,7 @@ def run_pool() -> int:
             "outcome": outcome,
             "elapsed_s": elapsed_s,
             "counters": counters,
+            "reported": reported,
             "leftovers": leftovers,
             "leftover_pids": leftover_pids,
         }
@@ -2540,6 +2662,7 @@ def run_pool() -> int:
                 "outcome": row["outcome"],
                 "duration_ms": round(row["elapsed_s"] * 1000),
                 "counts": row["counters"],
+                **row["reported"],
             }
             for row in ran_list
         ]
@@ -2553,6 +2676,7 @@ def run_pool() -> int:
                     "passed": True,
                     "outcome": "saved pass",
                     **{k: saved[j["name"]][k] for k in ("duration_ms", "counts", "ended_at", "host")},
+                    **reported_fields(saved[j["name"]]),
                 }
                 for j in saved_jobs
             ]
