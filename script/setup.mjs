@@ -1151,7 +1151,7 @@ function alive(/** @type {number} */ pid) {
 /**
  * Install the dependencies with npm ci, which empties node_modules before it fills it again, while nothing runs this
  * checkout's endpoint code, which loads its runtime packages from there. When this checkout's background service is
- * loaded as setup writes it, setup removes it first and loads it again afterwards. Setup stops at once, and says what
+ * loaded as setup writes it, apart from SHELL_VARIABLES, setup removes it first and loads it again afterwards. Setup stops at once, and says what
  * to do, when the loaded service differs from what setup writes, when the program on the port does not answer, or when
  * this checkout's endpoint there writes another home's state folder. It asks this checkout's endpoint
  * on the port to finish its open turns and exit, without the update mark, so that endpoint starts nothing, and waits
@@ -1175,7 +1175,8 @@ async function installDependencies(why) {
       );
       return false;
     }
-    if (job.loaded && serviceAsWritten()) return installUnderService(why, reason);
+    const contents = job.loaded ? serviceToPutBack() : null;
+    if (contents !== null) return installUnderService(why, reason, contents);
     if (job.loaded) {
       say(
         `stop: ${reason}, and this checkout's background service is loaded with other settings than setup would write, so its endpoint would run while node_modules is replaced. Nothing changed. Run script/setup --revert-service, which waits for its open turns, then script/setup, then script/setup --service.`,
@@ -1186,27 +1187,44 @@ async function installDependencies(why) {
   return replacePackages(reason);
 }
 
-/** Whether the installed service is the one setup would write now, so setup can remove it and put it back unchanged. */
-function serviceAsWritten() {
+/** What the service's plist takes from the shell that installed it. These differ from shell to shell, so they do not
+ * tell whether someone set the service up differently. */
+const SHELL_VARIABLES = ["PATH", "LANG", "TMPDIR"];
+
+/** The installed service's plist, when it is the one setup would write now apart from SHELL_VARIABLES, so setup can
+ * remove the service and put the same plist back; otherwise null. */
+function serviceToPutBack() {
   try {
-    return readFileSync(SERVICE_PLIST, "utf8") === serviceContents();
+    const installed = readFileSync(SERVICE_PLIST, "utf8");
+    return withoutShellVariables(installed) === withoutShellVariables(serviceContents()) ? installed : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** A plist's job as JSON with sorted keys, without SHELL_VARIABLES. @param {string} plist */
+function withoutShellVariables(plist) {
+  const read = spawnSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", "--", "-"], {
+    input: plist,
+    encoding: "utf8",
+  });
+  const job = JSON.parse(read.stdout);
+  for (const name of SHELL_VARIABLES) delete job.EnvironmentVariables?.[name];
+  return JSON.stringify(job, sortKeys);
 }
 
 /**
  * Remove this checkout's loaded service, replace the packages, and load the service again. Removing it waits for its
  * open turns, as --revert-service does. The service is loaded again even when npm ci fails, so a later setup finds it.
- * @param {string} why @param {string} reason
+ * @param {string} why @param {string} reason @param {string} contents the service's plist, put back as it was
  */
-async function installUnderService(why, reason) {
+async function installUnderService(why, reason, contents) {
   // Checked before the service goes: without the state folder, setup could neither reinstall nor load it again.
   if (cannotReplace(reason)) return false;
   say(formatMessage("setupServiceReinstall", { reason: why }));
   if (!(await serviceCommand(false))) return false;
   const replaced = await replacePackages(reason);
-  return (await serviceCommand(true)) && replaced;
+  return (await serviceCommand(true, false, contents)) && replaced;
 }
 
 /** Whether this run may not replace the packages, with the reason printed. @param {string} reason */
@@ -2586,6 +2604,18 @@ function serviceProgram() {
   };
 }
 
+/** A JSON.stringify replacer that gives every object's keys in sorted order.
+ * @param {string} _key @param {any} value */
+function sortKeys(_key, value) {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(
+        Object.keys(value)
+          .sort()
+          .map((key) => [key, value[key]]),
+      )
+    : value;
+}
+
 function serviceContents() {
   const exitTimeout = serviceExitTimeout(readObject(settingsPath()));
   if (exitTimeout === null) throw new Error(invalidServiceExitTimeout());
@@ -2614,16 +2644,8 @@ function serviceContents() {
     StandardErrorPath: log,
   };
   // A stable key order keeps repeated setup runs byte-identical. The plist uses no code digest or sign-in.
-  const sort = (/** @type {string} */ _key, /** @type {any} */ value) =>
-    value && typeof value === "object" && !Array.isArray(value)
-      ? Object.fromEntries(
-          Object.keys(value)
-            .sort()
-            .map((key) => [key, value[key]]),
-        )
-      : value;
   const plist = spawnSync("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", "--", "-"], {
-    input: JSON.stringify(job, sort),
+    input: JSON.stringify(job, sortKeys),
     encoding: "utf8",
   });
   if (plist.status !== 0) throw new Error("Could not make the background service's plist.");
@@ -2736,9 +2758,10 @@ async function waitUnloaded(old) {
  * its last step, it checks everything that can refuse before it changes anything. Then it waits for open turns,
  * unloads the old job, waits for an on-demand endpoint to give up the port, writes the plist and loads it, in that
  * order. A failure from the first change on leaves the old service loaded, or no service and no plist. With `quiet`,
- * for uninstall, another checkout's service is left as it is.
- * @param {boolean} installJob @param {boolean} [quiet] */
-async function serviceCommand(installJob, quiet = false) {
+ * for uninstall, another checkout's service is left as it is. `contents` is the plist to install, when it is not the
+ * one setup would write now.
+ * @param {boolean} installJob @param {boolean} [quiet] @param {string} [contents] */
+async function serviceCommand(installJob, quiet = false, contents = undefined) {
   try {
     if (platform() !== "darwin") throw new Error("The background service requires macOS.");
     if (process.env.PI_DELEGATED_RUN === "1") throw new Error("A delegated run cannot change the background service.");
@@ -2753,7 +2776,7 @@ async function serviceCommand(installJob, quiet = false) {
     }
     if (lock.holder) throw new Error(`${lockRefused(lock.holder)} Nothing changed; retry once it ends.`);
     try {
-      return await changeService(installJob, quiet, port);
+      return await changeService(installJob, quiet, port, contents);
     } finally {
       releaseLocks(lock.taken);
     }
@@ -2763,8 +2786,9 @@ async function serviceCommand(installJob, quiet = false) {
   }
 }
 
-/** serviceCommand's work, under its lock. @param {boolean} installJob @param {boolean} quiet @param {number} port */
-async function changeService(installJob, quiet, port) {
+/** serviceCommand's work, under its lock.
+ * @param {boolean} installJob @param {boolean} quiet @param {number} port @param {string} [contents] */
+async function changeService(installJob, quiet, port, contents) {
   // 1. Read what is installed and loaded, and refuse before changing anything.
   const installed = existsSync(SERVICE_PLIST);
   const old = shared.readService();
@@ -2786,7 +2810,7 @@ async function changeService(installJob, quiet, port) {
     throw new Error(
       `The loaded service runs other arguments than its plist, which changed after it was loaded, so setup cannot tell which endpoint to drain. Nothing changed. Put back the plist it was loaded from, or unload it with launchctl bootout ${target()}, then retry.`,
     );
-  const desired = installJob ? serviceContents() : null;
+  const desired = installJob ? (contents ?? serviceContents()) : null;
   const same = installed && desired !== null && desired === readFileSync(SERVICE_PLIST, "utf8");
   const loadedEnv = loaded ? loadedEnvironment(printed.stdout) : null;
   const desiredXdg = isAbsolute(process.env.XDG_STATE_HOME || "") ? process.env.XDG_STATE_HOME : undefined;

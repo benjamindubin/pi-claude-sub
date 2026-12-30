@@ -60,7 +60,7 @@ During unload, including `script/setup --revert-service`, launchd gives all the 
 
 Only one setup changes the service at a time; a second one stops at once and changes nothing. If setup fails after it has unloaded the old service, it also removes the plist, so the next Pi window starts an on-demand endpoint. If setup is killed at that point, the plist stays without a loaded service, and Pi starts on-demand endpoints too. Run `script/setup --service` again once the cause is fixed.
 
-When an update changes `package-lock.json`, `script/setup` reinstalls `node_modules`. The service's endpoint loads its packages from there, so setup lets its open turns finish, removes the service, reinstalls, and loads the service again. When the loaded service has other settings than setup would write, setup stops instead. Then run `script/setup --revert-service`, `script/setup`, and `script/setup --service`.
+When an update changes `package-lock.json`, `script/setup` reinstalls `node_modules`. The service's endpoint loads its packages from there, so setup lets its open turns finish, removes the service, reinstalls, and loads the service again. The service keeps the `PATH`, `LANG` and `TMPDIR` it was installed with. When the loaded service differs in anything else from what setup would write, setup stops instead. Then run `script/setup --revert-service`, `script/setup`, and `script/setup --service`.
 
 Run `script/setup --revert-service` to remove the service without changing the rest of the install. The next Pi window can start an on-demand endpoint again. To move the service to another checkout, remove it from the old checkout first. See the [LaunchAgent reference](reference.md#the-launchagent) for paths and timing.
 
