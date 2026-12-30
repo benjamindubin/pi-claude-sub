@@ -484,7 +484,7 @@ def native_env(launch: dict[str, Any], fixture: bool, *, tool_wait: float) -> di
         "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
         # A result with an image in it is held to this token count instead of its tool's declared size, 25,000
-        # unless set. A token is about a character or more, so MAX_RESULT_CHARS of text fits.
+        # unless set. Text rarely takes more than one token a character, so MAX_RESULT_CHARS of text fits.
         "MAX_MCP_OUTPUT_TOKENS": str(MAX_RESULT_CHARS),
         # Pi compacts; this overrides autoCompactEnabled.
         "DISABLE_AUTO_COMPACT": "1",
