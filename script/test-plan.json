@@ -83,6 +83,7 @@
         "tests.core.test_holders.UnrecordedHoldTest",
         "tests.core.test_isolation.AgentFolderIsolationTest",
         "tests.core.test_keychain_question.KeychainQuestionTest",
+        "tests.core.test_keychain_question.NamedProgramTest",
         "tests.core.test_private_port.PrivatePortTest",
         "tests.core.test_process_table.ProcessTableTest",
         "tests.core.test_readme_commands.ReadmeCommandsTest",
@@ -235,7 +236,7 @@
         "python3",
         "-B"
       ],
-      "expect": 539
+      "expect": 540
     },
     {
       "name": "unit-py",

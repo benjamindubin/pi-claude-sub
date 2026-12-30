@@ -393,7 +393,7 @@ The bridge starts Claude Code with two environment variables that say which prog
 
 A Pi that cannot open the login Keychain, as over SSH, uses the saved model list and the saved usage reading. It does not ask Claude Code for new ones, because Claude Code would ask the Keychain. macOS opens a password prompt that nobody can answer for each refused request, and bursts of them came before crashes of its Keychain service.
 
-The background service refreshes the usage reading, by default every 15 minutes. The model list is refreshed by the next Pi that can open the Keychain, and by `script/setup` in such a session. The Pi window says once that it shows saved figures.
+The background service refreshes the usage reading, by default every 15 minutes. The model list is refreshed by the next Pi that can open the Keychain, and by `script/setup` in such a session. The Pi window says once that it shows saved figures, also when the Keychain locks while Pi runs.
 
 To find out, the bridge asks macOS for the Keychain's state, which opens no prompt. A Pi process keeps the answer for 10 minutes, also in a new conversation, and then asks again without a restart. So it can notice an unlocked Keychain up to 10 minutes late. The bridge asks Claude Code as usual when a sign-in file is usable, when nothing is saved yet, or when the setting [`askLockedKeychain`](settings.md#the-settings-file) is `true`.
 

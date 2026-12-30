@@ -4722,6 +4722,13 @@ def has_sign_in_file() -> bool:
     return False
 
 
+def program_on_path(name: str) -> str | None:
+    """The program an absolute entry of PATH holds. A relative or an empty entry names the folder that Pi is opened in,
+    and that folder must not choose a program."""
+    folders = [folder for folder in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(folder)]
+    return shutil.which(name, path=os.pathsep.join(folders)) if folders else None
+
+
 def security_program() -> Path | None:
     """The `security` executable (`<ENV_PREFIX>_SECURITY`, else `/usr/bin/security`), verified to be executable."""
     configured = os.environ.get(f"{ENV_PREFIX}_SECURITY")
@@ -4730,7 +4737,7 @@ def security_program() -> Path | None:
     elif "/" in configured:
         candidate = Path(configured).resolve()
     else:
-        found = shutil.which(configured)
+        found = program_on_path(configured)
         if not found:
             return None
         candidate = Path(found).resolve()

@@ -490,9 +490,15 @@ export function usageFresh(cached: Json | null): boolean {
  * cannot open the login Keychain (`keepsSaved`), when there is a cached reading and `force` is off: the background
  * service in the desktop session keeps it current. */
 export async function readUsage(force = false): Promise<Json | null> {
-  const cached = readCachedUsage();
+  let cached = readCachedUsage();
   if (!force && cached && usageFresh(cached)) return cached;
-  if (notOwner() || (!force && cached && (await keepsSaved()))) return cached;
+  if (notOwner()) return cached;
+  if (!force && cached) {
+    const saved = await keepsSaved();
+    // Another process can have saved a newer reading while the Keychain was asked about.
+    cached = readCachedUsage() ?? cached;
+    if (saved || usageFresh(cached)) return cached;
+  }
   mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   if (!takeLock(USAGE_LOCK)) return cached;
   try {
@@ -1141,6 +1147,7 @@ export default function (pi: ExtensionAPI): void {
     discovering = true;
     try {
       publishModels(cliList(await refreshList(reuse)));
+      await tellKeepsSaved(current?.ctx);
     } catch {
       // The next round tries again.
     } finally {
@@ -1238,6 +1245,7 @@ export default function (pi: ExtensionAPI): void {
   const refreshUsage = async (force = false) => {
     try {
       publish(await readUsage(force));
+      await tellKeepsSaved(current?.ctx);
     } catch {
       // The next tick tries again.
     }
@@ -1350,7 +1358,8 @@ export default function (pi: ExtensionAPI): void {
       }
     })();
   };
-  /** Says once in a Pi process, where a person can see it, that saved figures are shown, and which setting changes it. */
+  /** Says once in a Pi process, where a person can see it, that saved figures are shown, and which setting changes it.
+   * The Keychain can lock while Pi runs, so each background refresh looks too. */
   const tellKeepsSaved = async (ctx: any) => {
     if (ctx?.hasUI === false || typeof ctx?.ui?.notify !== "function" || notOwner()) return;
     if (!offered.length && !readCachedUsage()) return;

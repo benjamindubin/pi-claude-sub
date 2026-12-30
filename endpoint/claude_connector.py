@@ -53,7 +53,6 @@ import os
 import pwd
 import queue
 import re
-import shutil
 import signal
 import stat
 import struct
@@ -154,13 +153,6 @@ CLAUDE_ENV = f"{provider_core.ENV_PREFIX}_CLAUDE"
 VERSION_SECONDS = 15.0
 
 
-def program_on_path(name: str) -> str | None:
-    """The program an absolute entry of PATH holds. A relative or an empty entry names the folder that Pi is opened in,
-    and that folder must not choose a program."""
-    folders = [folder for folder in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(folder)]
-    return shutil.which(name, path=os.pathsep.join(folders)) if folders else None
-
-
 def find_claude() -> Path:
     """The installed Claude Code: `<ENV_PREFIX>_CLAUDE`, else `claude` on PATH, then `~/.local/bin/claude`. A
     configured path that is not an absolute executable file, including an empty one, is an error, never a reason to run
@@ -177,7 +169,7 @@ def find_claude() -> Path:
             " unset it to use the claude on PATH",
         )
     home = Path.home()
-    candidates = [program_on_path("claude"), str(home / ".local/bin/claude")]
+    candidates = [provider_core.program_on_path("claude"), str(home / ".local/bin/claude")]
     for candidate in candidates:
         if candidate and os.path.isabs(candidate) and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return Path(candidate)
@@ -740,7 +732,7 @@ def read_probe(proc: subprocess.Popen[bytes], options: dict[str, Any], what: str
 
 def node_executable() -> Path:
     """The absolute Node the worker runs on: the one on PATH, whose version setup checked, before the fixed places."""
-    found = program_on_path("node")
+    found = provider_core.program_on_path("node")
     if found:
         return Path(found)
     for candidate in NODE_CANDIDATES:
