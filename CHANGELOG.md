@@ -6,6 +6,7 @@
 - New setting `systemCertificates`. With `false`, Claude Code uses only its own certificate authorities and does not search the macOS Keychain for more when it starts. On a Mac with a smart card or a key in the Secure Enclave, macOS can leave that search unanswered, and the turn then waited for 15 minutes. The default stays `true`.
 - Many open conversations no longer stop new ones. The endpoint kept the number of files that macOS gives a program at first, 256, and about 60 open conversations used them up. It now lets itself open as many as the system allows.
 - When a conversation cannot start because no more files can be opened, Pi says so. The folders of a conversation that ends in that state are deleted later. Before, they stayed until the temporary folder was emptied.
+- An update that changes `package-lock.json` no longer stops when you run `script/setup` from another shell than the one that installed the background service. Setup compared the service's `PATH`, `LANG` and `TMPDIR` too. It now ignores a difference in these three and puts the service back as it was.
 
 ## [1.0.0] - 2026-12-24
 

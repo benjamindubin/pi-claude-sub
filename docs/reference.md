@@ -174,9 +174,9 @@ npm leaves `package-lock.json` out of an npm install, so setup never runs `npm c
 
 `npm ci` empties `node_modules` before it fills it again, and the endpoint loads its packages from there. So before it runs, setup asks this checkout's endpoint on the port to finish its open turns and exit, without starting anything, and waits as long as the turns take. It holds the endpoint's start lock until `npm ci` ends, so no Pi window starts an endpoint meanwhile.
 
-When this checkout's background service is loaded as setup would write it, setup removes it first, as `--revert-service` does, and loads it again after `npm ci`, even when `npm ci` fails.
+When this checkout's background service is loaded as setup would write it, setup removes it first, as `--revert-service` does, and loads it again after `npm ci`, even when `npm ci` fails. The service's file holds `PATH`, `LANG` and `TMPDIR` of the shell that installed it. Setup ignores a difference in these three and puts the same file back.
 
-Setup stops instead, and changes nothing, when that service was loaded with other settings, such as another port. It also stops when this checkout's endpoint on the port says it runs as a background service that setup did not find, when the program on the port does not answer, or when another process runs a file from this checkout's `endpoint/` folder. Its message says what to do.
+Setup stops instead, and changes nothing, when that service was loaded with any other difference, such as another port. It also stops when this checkout's endpoint on the port says it runs as a background service that setup did not find, when the program on the port does not answer, or when another process runs a file from this checkout's `endpoint/` folder. Its message says what to do.
 
 When that compatible endpoint exits within the 10 seconds setup waits, and Pi windows held it, setup starts the new version through the extension's own start path, as `script/setup --start-endpoint` does. Setup reads the old endpoint's `holders.json` after it exits and holds the new endpoint for each window listed there, as the window does when its session starts. A window that uses another provider sends no request, and a delegated run never starts an endpoint, so without this step neither would find one.
 
