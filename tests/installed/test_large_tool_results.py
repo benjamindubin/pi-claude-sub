@@ -1,5 +1,5 @@
-"""The installed Claude Code gives the model a result that Pi has shortened whole, and saves a larger one to a file. A fake
-API on this machine stands in for the model, so no sign-in is used and no model request is made."""
+"""The installed Claude Code gives the model a result that Pi has shortened whole, and saves a larger one to a file.
+A fake API on this machine stands in for the model, so no sign-in is used and no model request is made."""
 
 from __future__ import annotations
 
