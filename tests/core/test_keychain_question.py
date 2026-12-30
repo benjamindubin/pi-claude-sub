@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import os
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -16,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "endpoint" / "core"))
 
 import keychain_question  # noqa: E402
+import provider_core  # noqa: E402
+
+from tests.core.temp_folders import temp_folder  # noqa: E402
 
 FILE = "/fixture/login.keychain-db"
 
@@ -80,3 +84,17 @@ class KeychainQuestionTest(unittest.TestCase):
 
     def test_another_question_is_refused(self) -> None:
         self.assertEqual(self.ask(Framework(status=7), "find-generic-password", "x")[0], 2)
+
+
+class NamedProgramTest(unittest.TestCase):
+    def test_a_program_named_without_a_folder_is_never_the_one_in_the_opened_folder(self) -> None:
+        opened, chosen = temp_folder(self, "opened-"), temp_folder(self, "chosen-")
+        for folder in (opened, chosen):
+            (folder / "ask-keychain").write_text("#!/bin/sh\n", encoding="utf-8")
+            (folder / "ask-keychain").chmod(0o755)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(opened)
+        name = f"{provider_core.ENV_PREFIX}_SECURITY"
+        for path, found in ((f":.:{chosen}", (chosen / "ask-keychain").resolve()), (".:", None), ("", None)):
+            with self.subTest(path=path), mock.patch.dict(os.environ, {name: "ask-keychain", "PATH": path}):
+                self.assertEqual(provider_core.security_program(), found)

@@ -119,7 +119,8 @@ async function runningEndpoint(identity = mine, status = {}, afterStatus = () =>
 const runner = join(home, "runner.mjs");
 writeFileSync(
   runner,
-  `import { registerHooks } from "node:module";
+  `import { rmSync } from "node:fs";
+import { registerHooks } from "node:module";
 // As Pi does for a new conversation, "fresh" loads every file of the extension again.
 registerHooks({
   resolve(specifier, context, next) {
@@ -164,6 +165,13 @@ try {
 }
 const usage = await ext.readUsage(process.env.BRIDGE_TEST_UNFORCED !== "1");
 result.usageObservedAt = usage?.observedAt ?? null;
+if (process.env.BRIDGE_TEST_LOCKS_LATER) {
+  result.noticesWhileOpen = notices.length;
+  rmSync(process.env.BRIDGE_TEST_LOCKS_LATER);
+  // The kept answer has expired.
+  delete globalThis[Symbol.for(${JSON.stringify(`${CONFIG.package}.login-keychain-locked`)})];
+  handlers.turn_end({}, ctx);
+}
 // Background work the session start began (a refresh, a usage reading) has time to run.
 await new Promise((resolve) => setTimeout(resolve, 1500));
 await handlers.session_shutdown({ reason: "quit" });
@@ -399,16 +407,17 @@ test("an ordinary Pi still refreshes the model list, reads usage itself and hold
 
 /**
  * The settings of a Mac session that cannot open the login Keychain, as over SSH, and the number of times it was asked.
- * @param {import("node:test").TestContext} t
+ * `first` is what the program that is asked does before it answers.
+ * @param {import("node:test").TestContext} t @param {string} [first]
  */
-function lockedKeychain(t) {
+function lockedKeychain(t, first = "") {
   const folder = tempDir("bridge-locked-keychain-", t);
   const log = join(folder, "asked");
   const security = join(folder, "security");
   writeFileSync(log, "");
   writeFileSync(
     security,
-    `#!/bin/sh\necho "$1" >> "${log}"\necho "security: SecKeychainCopySettings: User interaction is not allowed." >&2\nexit 36\n`,
+    `#!/bin/sh\necho "$1" >> "${log}"\n${first}\necho "security: SecKeychainCopySettings: User interaction is not allowed." >&2\nexit 36\n`,
     { mode: 0o755 },
   );
   mkdirSync(join(folder, "Library", "Keychains"), { recursive: true });
@@ -493,6 +502,38 @@ test("with a saved usage reading and no saved list, a Pi that cannot open the lo
   });
   assert.doesNotMatch(callsMade(), /usage/);
   assert.equal(run.parsed.notices.length, 1, JSON.stringify(run.parsed));
+});
+
+test("a Pi whose login Keychain locks later says so then", { skip: process.platform !== "darwin" }, async (t) => {
+  fresh(t);
+  const endpoint = await runningEndpoint();
+  t.after(() => endpoint.close());
+  const open = join(tempDir("bridge-open-keychain-", t), "open");
+  writeFileSync(open, "");
+  const { env } = lockedKeychain(t, `[ -f "${open}" ] && exit 0`);
+  const run = await runExtension({ ...env, BRIDGE_TEST_UNFORCED: "1", BRIDGE_TEST_LOCKS_LATER: open });
+  assert.equal(run.parsed.noticesWhileOpen, 0, JSON.stringify(run.parsed));
+  assert.equal(run.parsed.notices.length, 1, JSON.stringify(run.parsed));
+});
+
+test("a usage reading that arrives while the Keychain is asked about is used and not read again", {
+  skip: process.platform !== "darwin",
+}, async (t) => {
+  fresh(t);
+  const endpoint = await runningEndpoint();
+  t.after(() => endpoint.close());
+  const own = join(tempDir("bridge-newer-usage-", t), "state");
+  mkdirSync(own, { recursive: true });
+  const file = join(own, "usage.json");
+  writeFileSync(file, JSON.stringify(reading));
+  const now = Date.now();
+  const newer = `${file}.newer`;
+  writeFileSync(newer, JSON.stringify({ ...reading, observedAt: now, checkedAt: now }));
+  // The keychain is open, and the background service saves a reading before that answer comes.
+  const { env } = lockedKeychain(t, `cp "${newer}" "${file}"; exit 0`);
+  const run = await runExtension({ ...env, [`${ENV}_STATE_DIR`]: own, BRIDGE_TEST_UNFORCED: "1" });
+  assert.equal(run.parsed.usageObservedAt, now, JSON.stringify(run.parsed));
+  assert.doesNotMatch(callsMade(), /usage/);
 });
 
 test("without a program of its own to ask, the bridge asks through its own question and never runs security", {

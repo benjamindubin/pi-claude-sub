@@ -327,20 +327,26 @@ function keychainAnswer(ok: boolean, stdout: string, stderr: string, fallback: s
   return { state: "unknown", said };
 }
 
-/** The program and arguments that ask about the Keychain in `file`. */
-function keychainQuestion(file: string, environment: Record<string, string | undefined>): [string, string[]] {
+/** The program and arguments that ask about the Keychain in `file`. A name without a folder means the program that an
+ * absolute entry of PATH holds; undefined when there is none. */
+function keychainQuestion(
+  file: string,
+  environment: Record<string, string | undefined>,
+): [string, string[]] | undefined {
   const ask = ["show-keychain-info", file];
   const named = environment[`${ENV}_SECURITY`];
-  return named
-    ? [named, ask]
-    : [systemPython, ["-I", "-B", join(ROOT, "endpoint", "core", "keychain_question.py"), ...ask]];
+  if (!named) return [systemPython, ["-I", "-B", join(ROOT, "endpoint", "core", "keychain_question.py"), ...ask]];
+  const program = named.includes("/") ? named : programOnPath(named);
+  return program ? [program, ask] : undefined;
 }
 
 export function keychainState(environment: Record<string, string | undefined> = process.env): KeychainState {
   if (process.platform !== "darwin") return { state: "none" };
   const file = loginKeychain(environment);
   if (!existsSync(file)) return { state: "none" };
-  const [program, args] = keychainQuestion(file, environment);
+  const question = keychainQuestion(file, environment);
+  if (!question) return { state: "unknown", said: `${ENV}_SECURITY names no program on PATH` };
+  const [program, args] = question;
   const out = spawnSync(program, args, {
     encoding: "utf8",
     env: environment,
@@ -358,9 +364,11 @@ async function desktopSignInNeeded(): Promise<boolean> {
   if (process.platform !== "darwin" || signInFile()) return false;
   const file = loginKeychain();
   if (!existsSync(file)) return false;
+  const question = keychainQuestion(file, process.env);
+  if (!question) return false;
+  const [program, args] = question;
   return await new Promise((resolve) => {
     try {
-      const [program, args] = keychainQuestion(file, process.env);
       execFile(program, args, { timeout: 5_000 }, (error, out, err) => {
         resolve(keychainAnswer(!error, out, err, error?.message ?? "").state === "locked");
       });

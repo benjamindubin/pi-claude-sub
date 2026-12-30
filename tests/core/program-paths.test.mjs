@@ -56,6 +56,31 @@ test("a program on PATH is never the one in the opened folder", () => {
   }
 });
 
+test("a program that <ENV>_SECURITY names is never the one in the opened folder", {
+  skip: process.platform !== "darwin",
+}, () => {
+  const opened = tempDir("bridge-opened-");
+  const chosen = tempDir("bridge-chosen-");
+  mkdirSync(join(opened, "Library", "Keychains"), { recursive: true });
+  writeFileSync(join(opened, "Library", "Keychains", "login.keychain-db"), "");
+  writeFileSync(join(opened, "ask-keychain"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  writeFileSync(join(chosen, "ask-keychain"), "#!/bin/sh\necho 'User interaction is not allowed' >&2\nexit 36\n", {
+    mode: 0o755,
+  });
+  const before = process.cwd();
+  process.chdir(opened);
+  try {
+    const PATHS = { [`:.:${chosen}`]: "locked", [chosen]: "locked", ".:": "unknown" };
+    for (const [PATH, state] of Object.entries(PATHS))
+      withEnv({ PATH }, () => {
+        const answer = endpoint.keychainState({ HOME: opened, PATH, [`${ENV}_SECURITY`]: "ask-keychain" });
+        assert.equal(answer.state, state, `${PATH}: ${JSON.stringify(answer)}`);
+      });
+  } finally {
+    process.chdir(before);
+  }
+});
+
 test("the endpoint's Python loads no module from the opened folder", () => {
   const opened = tempDir("bridge-opened-");
   const ran = join(tempDir("bridge-ran-"), "ran");
