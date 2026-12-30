@@ -58,6 +58,7 @@
   "noOveragePossible": "Request refused: Claude Code could charge you for this request beyond your subscription, and X-Pi-Subscription-No-Overage forbids that billing.",
   "noOverageUnenforced": "Request refused: the serving endpoint's status did not confirm X-Pi-Subscription-No-Overage enforcement, so billing beyond the subscription is not ruled out.",
   "noOverageUnverified": "Request refused: the bridge could not confirm X-Pi-Subscription-No-Overage enforcement because the serving endpoint gave no usable status reply, so billing beyond the subscription is not ruled out.",
+  "keepsSavedKeychainLocked": "The login Keychain is locked in this session, so {package} uses the saved model list and plan usage. To ask Claude Code all the same, set \"askLockedKeychain\": true in {file}.",
   "startupModelReplaced": "{next} replaces {previous} as the starting model.",
   "sessionOutdated": "{package} was updated after this Pi session started, and this session cannot use the updated version. Run /reload, then try again.",
   "setupDependencyUnloadable": "{name} is installed but does not load ({reason}). Delete {folder}, then run script/setup to install it again.",

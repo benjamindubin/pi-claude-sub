@@ -140,7 +140,7 @@ Each code's words say only what the code itself says. Claude Code sends `org_lev
 
 Pi lists each model by its id, under the provider `claude-sub`. In `/login`, the provider's name is Anthropic, and a status-line package can show that name beside the model. Pi's thinking levels map to Claude Code's effort levels. The bridge offers only the levels Claude Code reports for that model.
 
-The bridge asks Claude Code for the model list when a session starts and every 1,800 seconds (30 minutes) after that, with no model request. `PI_CLAUDE_SUB_DISCOVERY_SECONDS` sets the interval in seconds. The bridge saves each list in the state folder.
+The bridge asks Claude Code for the model list when a session starts and every 1,800 seconds (30 minutes) after that, with no model request. `PI_CLAUDE_SUB_DISCOVERY_SECONDS` sets the interval in seconds. The bridge saves each list in the state folder. A Pi that [cannot open the login Keychain](#a-locked-login-keychain) skips these questions while it has a saved list.
 
 When Pi refreshes its model list, as `/model` does, the bridge answers at once with the saved list and asks Claude Code again in the background. A list that differs replaces the saved one without a restart. When Claude Code cannot be asked, the saved list stays. Before a valid list is saved, Pi offers none of this bridge's models until a refresh saves one, while `endpoint/endpoint.py models` falls back to the line aliases Claude Code resolves to the newest release of each line.
 
@@ -382,6 +382,14 @@ The bridge starts Claude Code with two environment variables that say which prog
 | `CLAUDE_CODE_ENTRYPOINT` | `pi-claude-sub` | Claude Code's label for what started it. The Agent SDK sets `sdk-ts` when it is empty. Anthropic's list of environment variables does not include it |
 
 [Other people have measured](https://github.com/anthropics/claude-code/issues/97074) the 5-hour limit filling faster with the label `sdk-ts` than in Claude Code itself. Some of them report that a tool's own name avoids this. Neither has been checked for this bridge.
+
+## A locked login Keychain
+
+A Pi that cannot open the login Keychain, as over SSH, uses the saved model list and the saved usage reading. It does not ask Claude Code for new ones, because Claude Code would ask the Keychain. macOS opens a password prompt that nobody can answer for each refused request, and bursts of them came before crashes of its Keychain service.
+
+The background service refreshes the usage reading, by default every 15 minutes. The model list is refreshed by the next Pi that can open the Keychain, and by `script/setup` in such a session. The Pi window says once that it shows saved figures.
+
+To find out, the bridge asks `security show-keychain-info` once for each Pi process. It keeps the answer for 10 minutes, also in a new conversation, so an unlocked Keychain can be noticed up to 10 minutes late. The bridge asks Claude Code as usual when a sign-in file is usable, when nothing is saved yet, or when the setting [`askLockedKeychain`](settings.md#the-settings-file) is `true`.
 
 ## The sign-in check
 

@@ -364,6 +364,28 @@ async function desktopSignInNeeded(): Promise<boolean> {
   });
 }
 
+/** An answer about the login Keychain, younger than this, holds for the whole Pi process. */
+const KEYCHAIN_ANSWER_MS = 10 * 60_000;
+// This package's own, kept in the process because Pi loads the extension again for a new conversation.
+const KEYCHAIN_ANSWER = Symbol.for(`${PACKAGE}.login-keychain-locked`);
+
+/**
+ * Whether only the desktop session can use the CLI's sign-in: it has no sign-in file, and macOS will not open the login
+ * Keychain here, as over SSH. Each refused question makes the Keychain service open a password prompt that nobody can
+ * answer, and hundreds of them in a minute came before crashes of that service. So this package asks once for each Pi
+ * process and keeps the answer for KEYCHAIN_ANSWER_MS.
+ */
+export async function signInOnlyOnDesktop(): Promise<boolean> {
+  if (process.platform !== "darwin" || signInFile()) return false;
+  const shared = globalThis as Record<symbol, { at: number; locked: Promise<boolean> } | undefined>;
+  let known = shared[KEYCHAIN_ANSWER];
+  if (!known || Date.now() - known.at >= KEYCHAIN_ANSWER_MS) {
+    known = { at: Date.now(), locked: desktopSignInNeeded() };
+    shared[KEYCHAIN_ANSWER] = known;
+  }
+  return await known.locked;
+}
+
 /** Where the CLI may keep a sign-in outside the login Keychain and read it without the Keychain: bridge.json
  * `signInFiles`, or the files `<ENV>_SIGN_IN_FILES` lists (separated by the path delimiter, `:`) when it is set, even
  * empty. `~/` means HOME, and a relative path means that path from the current folder. */
