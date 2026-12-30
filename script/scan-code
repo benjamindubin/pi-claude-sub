@@ -1,0 +1,54 @@
+#!/bin/sh
+# Scans the whole repository for security mistakes with Semgrep. script/check runs it, and a finding fails it.
+#
+# The rule packs are downloaded for each scan, because their license does not allow a copy in a repository. When
+# Semgrep, curl or a pack is missing, the scan is reported as skipped, or fails under CHECK_REQUIRE_ALL=1, as in CI.
+# .semgrepignore leaves out installed packages.
+#
+# CHECK_SEMGREP_JOBS is how many files Semgrep scans at once, 2 unless it is set. On its own, Semgrep uses every
+# processor. Beside running tests most of that is wasted: on a full computer with 10 processors, the same scan took 427
+# seconds that way and 202 with 2 jobs.
+set -eu
+cd "$(dirname "$0")/.."
+
+jobs=${CHECK_SEMGREP_JOBS:-2}
+case "$jobs" in
+  0* | *[!0123456789]*)
+    echo "check: CHECK_SEMGREP_JOBS must be a whole number of at least 1, not '$jobs'" >&2
+    exit 2
+    ;;
+esac
+
+skip() {
+  if [ "${CHECK_REQUIRE_ALL:-}" = 1 ]; then
+    echo "check: Semgrep did not scan: $1. CHECK_REQUIRE_ALL=1 requires every checker" >&2
+    exit 1
+  fi
+  echo "check: skipped: Semgrep, $1"
+  exit 0
+}
+
+command -v semgrep >/dev/null 2>&1 || skip "it is not installed"
+command -v curl >/dev/null 2>&1 || skip "curl is not installed"
+
+# Semgrep leaves files in its temporary folder, so it gets one that goes with the scan.
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/scan-code.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$scratch/tmp"
+for pack in default secrets command-injection; do
+  reason=$(curl -fsSL -o "$scratch/$pack.yml" "https://semgrep.dev/c/p/$pack" 2>&1) ||
+    skip "its rule packs did not download ($pack: $reason)"
+done
+
+# Without --no-rewrite-rule-ids, the folder of a downloaded pack stands before each rule's name. A nosemgrep comment
+# names the rule alone.
+status=0
+TMPDIR="$scratch/tmp" semgrep scan --jobs "$jobs" --metrics=off --disable-version-check --no-rewrite-rule-ids \
+  --quiet --error \
+  --config "$scratch/default.yml" --config "$scratch/secrets.yml" --config "$scratch/command-injection.yml" . \
+  >"$scratch/log" 2>&1 || status=$?
+[ "$status" = 0 ] || cat "$scratch/log" >&2
+exit "$status"

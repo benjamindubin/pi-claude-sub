@@ -24,7 +24,7 @@ have() {
   return 1
 }
 
-shell_scripts="script/check script/test script/setup script/check-leftovers script/test-without-guard script/test-run-checks script/test-workers"
+shell_scripts="script/check script/scan-code script/test script/setup script/check-leftovers script/test-without-guard script/test-run-checks script/test-workers"
 python_code="endpoint script/core-digest script/bench script/test-plan-write"
 # The standard test kit's Python pool, checked with the kit's checker settings.
 kit_pool="script/test-pool"
@@ -64,24 +64,7 @@ echo "check: secrets"
 if have gitleaks; then gitleaks dir . --no-banner --redact --log-level warn; fi
 
 echo "check: code security"
-packs="https://semgrep.dev/c/p/default"
-if have semgrep && have curl; then
-  # Semgrep downloads its default, secrets and command-injection rule packs on each run. Their license does not
-  # allow a copy in this repository. It scans the whole repository: .semgrepignore leaves out node_modules.
-  if curl -fsSI --max-time 15 "$packs" >/dev/null 2>&1; then
-    # Semgrep leaves a folder in TMPDIR, so it gets a scratch folder of its own, removed when it ends.
-    semgrep_tmp=$(mktemp -d "${TMPDIR:-/tmp}/semgrep.XXXXXXXX")
-    trap 'rm -rf "$semgrep_tmp"' EXIT
-    TMPDIR="$semgrep_tmp" semgrep scan --metrics=off --quiet --error --config p/default --config p/secrets --config p/command-injection .
-    rm -rf "$semgrep_tmp"
-    trap - EXIT
-  elif [ "${CHECK_REQUIRE_ALL:-}" = 1 ]; then
-    echo "check: Semgrep's rule packs could not be downloaded, and CHECK_REQUIRE_ALL=1 requires every checker" >&2
-    exit 1
-  else
-    echo "check: skipped: semgrep, because its rule packs could not be downloaded"
-  fi
-fi
+script/scan-code
 if have uv; then
   # shellcheck disable=SC2086
   uvx bandit@1.9.4 --quiet --recursive $python_code

@@ -107,7 +107,7 @@
       "name": "curl",
       "min": "7.0",
       "origin": "third-party",
-      "use": "tests only: checks that Semgrep's rule packs can be downloaded"
+      "use": "tests only: downloads Semgrep's rule packs (script/scan-code)"
     },
     {
       "name": "publint",
