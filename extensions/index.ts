@@ -48,6 +48,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
@@ -868,9 +869,9 @@ function loginExpiryLeadDays(): number {
 
 /** Whether a Pi that cannot open the login Keychain asks the CLI for models and usage all the same: the settings file's
  * `askLockedKeychain`, else no. */
-function asksLockedKeychain(): boolean {
+async function asksLockedKeychain(): Promise<boolean> {
   try {
-    return JSON.parse(readFileSync(settingsPath(), "utf8"))?.askLockedKeychain === true;
+    return JSON.parse(await readFile(settingsPath(), "utf8"))?.askLockedKeychain === true;
   } catch {
     return false; // No settings file: the default.
   }
@@ -878,7 +879,7 @@ function asksLockedKeychain(): boolean {
 
 /** Whether this Pi keeps the saved model list and usage instead of asking the CLI, which would ask a Keychain that
  * cannot be opened here. */
-const keepsSaved = async (): Promise<boolean> => !asksLockedKeychain() && (await signInOnlyOnDesktop());
+const keepsSaved = async (): Promise<boolean> => !(await asksLockedKeychain()) && (await signInOnlyOnDesktop());
 const TOLD_KEEPS_SAVED = Symbol.for(`${PACKAGE}.told-keeps-saved`);
 
 /** Whether the docs trim is on: `<ENV>_DOCS_TRIM` (1 or 0), else the settings file, else on. */
@@ -1351,7 +1352,8 @@ export default function (pi: ExtensionAPI): void {
   };
   /** Says once in a Pi process, where a person can see it, that saved figures are shown, and which setting changes it. */
   const tellKeepsSaved = async (ctx: any) => {
-    if (ctx?.hasUI === false || typeof ctx?.ui?.notify !== "function" || notOwner() || !offered.length) return;
+    if (ctx?.hasUI === false || typeof ctx?.ui?.notify !== "function" || notOwner()) return;
+    if (!offered.length && !readCachedUsage()) return;
     const told = globalThis as Record<symbol, boolean | undefined>;
     if (told[TOLD_KEEPS_SAVED] || !(await keepsSaved()) || told[TOLD_KEEPS_SAVED] || stopped) return;
     told[TOLD_KEEPS_SAVED] = true;
