@@ -317,7 +317,7 @@
         "python3",
         "-B"
       ],
-      "expect": 19
+      "expect": 20
     },
     {
       "name": "core-node",
@@ -333,6 +333,7 @@
       "unittest": [
         "tests.installed.test_claude_installed.InstalledClaudeTest",
         "tests.installed.test_cli_present.InstalledCliTest",
+        "tests.installed.test_large_tool_results.InstalledLargeToolResultTest",
         "tests.installed.test_restore.RestoreTest",
         "tests.installed.test_tool_result_cleanup.InstalledToolResultCleanupTest"
       ],
@@ -343,7 +344,7 @@
         "-B"
       ],
       "installed": true,
-      "expect": 10
+      "expect": 12
     },
     {
       "name": "run-checks",

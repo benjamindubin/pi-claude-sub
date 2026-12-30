@@ -59,7 +59,10 @@ class Mcp:
                                      stdout=subprocess.PIPE, text=True)
         self.n = 0
         self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
-        self.request("tools/list", {})
+        listed = self.request("tools/list", {})
+        with OUT:
+            LOG.write(json.dumps({"type": "mcp_tools", "tools": listed.get("tools")}) + "\n")
+            LOG.flush()
 
     def request(self, method, params):
         self.n += 1
@@ -320,7 +323,11 @@ class ClaudeEndpoint:
             conn.close()
 
     def messages(self, messages: list[dict[str, Any]], **headers: str) -> Response:
-        body = {"model": MODEL, "stream": True, "max_tokens": 1000, "messages": messages, "tools": TOOLS}
+        return self.offer(TOOLS, messages, **headers)
+
+    def offer(self, tools: list[dict[str, Any]], messages: list[dict[str, Any]], /, **headers: str) -> Response:
+        """`messages` with these tools in place of the usual ones."""
+        body = {"model": MODEL, "stream": True, "max_tokens": 1000, "messages": messages, "tools": tools}
         path = "/v1/messages"
         if headers.get("x-pi-extension") == "1":
             path = f"/_pi/instance/{self.instance()}{path}"
@@ -500,6 +507,22 @@ class ClaudeSessionTest(unittest.TestCase):
                     self.assertEqual(response.stop_reason, "tool_use", response.error)
                     self.assertEqual(len(response.tool_uses), count)
                     self.assertLess(took, 6, f"the response took {took:.1f} s")
+
+    def test_every_tool_is_declared_with_a_size_that_holds_what_pi_has_shortened(self) -> None:
+        other: dict[str, Any] = {
+            "name": "other",
+            "description": "Another of Pi's tools.",
+            "input_schema": {"type": "object"},
+        }
+        with ClaudeEndpoint() as endpoint:
+            first = endpoint.offer([*TOOLS, other], [user("CALL-READ")], **bound("sizes", 1))
+            self.assertEqual(first.stop_reason, "tool_use", first.error)
+            (listed,) = [m["tools"] for m in endpoint.sent() if m.get("type") == "mcp_tools"]
+        # Pi shortens its own output to 51,200 bytes, and Claude Code moves more than 50,000 characters to a file.
+        self.assertEqual(
+            {tool["name"]: tool.get("_meta") for tool in listed},
+            {tool["name"]: {"anthropic/maxResultSizeChars": 60_000} for tool in [*TOOLS, other]},
+        )
 
     def test_large_user_attached_and_tool_result_images_cross_endpoint_and_real_mcp_bridge(self) -> None:
         large_png = base64.b64encode(

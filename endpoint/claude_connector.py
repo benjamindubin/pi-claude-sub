@@ -99,6 +99,10 @@ PROVIDER_ID = provider_core.PROVIDER_ID
 RECEIPT_SCHEMA = f"{provider_core.SCHEMA_PREFIX}.receipt.v1"
 MCP_SERVER = "pi"
 MCP_PREFIX = "mcp__pi__"
+# Claude Code saves a tool result over 50,000 characters to a file and gives the model a short preview, unless the
+# tool declares another limit. Pi shortens the output of its own tools to 51,200 bytes, so 50,000 would cut that a
+# second time. A larger result still goes to a file.
+MAX_RESULT_CHARS = 60_000
 TOOL_USE_ID_KEY = "claudecode/toolUseId"
 FIXTURE_MARKER = ".claude-provider-fixture"
 PROJECT_MARKER = ".pi-claude-sub-tool-project-v1"
@@ -501,6 +505,15 @@ def native_env(launch: dict[str, Any], fixture: bool, *, tool_wait: float) -> di
         **({} if system_certificates() else {"CLAUDE_CODE_CERT_STORE": "bundled"}),
         **launch["env"],
     }
+
+
+def declare_result_size(tools_file: Path) -> None:
+    """Declare MAX_RESULT_CHARS on each tool in the list the bridge's MCP server reads. Claude Code reads it from
+    the tool's `_meta`."""
+    tools = json.loads(tools_file.read_text(encoding="utf-8"))
+    for tool in tools:
+        tool["_meta"] = {"anthropic/maxResultSizeChars": MAX_RESULT_CHARS}
+    tools_file.write_text(json.dumps(tools), encoding="utf-8")
 
 
 def claude_project_name(cwd: Path) -> str:
@@ -1859,6 +1872,7 @@ class ClaudeConnector(Connector):
         cwd.mkdir(mode=0o700)
         servers = {}
         if bridge is not None:
+            declare_result_size(bridge.tools_file)
             servers[MCP_SERVER] = {
                 "type": "stdio",
                 "command": sys.executable,

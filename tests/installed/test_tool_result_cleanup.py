@@ -96,6 +96,7 @@ class FixtureAPI(ThreadingHTTPServer):
         self.home: Path | None = None
         self.pause = pause
         self.tool_result_received = threading.Event()
+        self.result_content: Any = None
         self.allow_reply = threading.Event()
         self.spill: Path | None = None
         self.spill_checked = False
@@ -136,6 +137,7 @@ class Handler(BaseHTTPRequestHandler):
                 if self.server.home.resolve() in spill.parents:
                     self.server.spill = spill
                     self.server.spill_checked = spill.is_file() and MARKER.encode() in spill.read_bytes()
+            self.server.result_content = result["content"]
             self.server.tool_result_received.set()
             if self.server.pause:
                 self.server.allow_reply.wait(20)

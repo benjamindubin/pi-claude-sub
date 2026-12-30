@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Claude gets tool results of up to 60,000 characters whole. Before, Claude Code moved a result over 50,000 characters to a file and showed Claude the first 2 KB, also when Pi had just shortened it to 51,200 bytes. Larger results still go to a file. See [Tool results](docs/reference.md#tool-results).
 - A Pi started over SSH no longer asks the locked macOS Keychain several times for the model list and the plan's usage. It uses the saved list and the saved reading, which the background service keeps current. Many such starts in a short time could crash macOS's Keychain service, and sign-ins on that Mac then waited. The new setting `askLockedKeychain` brings the old behavior back.
 - `script/check` scans the code with `script/scan-code`, which keeps Semgrep to two files at a time. Before, Semgrep took every processor and slowed the tests that run beside it. `CHECK_SEMGREP_JOBS` sets another number. The rule packs are the same.
 - New setting `systemCertificates`. With `false`, Claude Code uses only its own certificate authorities and does not search the macOS Keychain for more when it starts. On a Mac with a smart card or a key in the Secure Enclave, macOS can leave that search unanswered, and the turn then waited for 15 minutes. The default stays `true`.
