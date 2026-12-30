@@ -29,7 +29,8 @@ import claude_connector  # noqa: E402
 MODEL = "claude-sonnet-4-6"
 TOOLS = [{"name": "read", "description": "Read the fixture.", "input_schema": {"type": "object"}}]
 MARKER = "fixture-relay-marker-432-not-a-credential"
-RESULT = MARKER + " " + "x " * 45_000
+# Longer than the 500,000 characters the bridge declares for each tool, so Claude Code saves it to a file.
+RESULT = MARKER + " " + "x " * 260_000
 
 
 class SpillEndpoint(Endpoint):
@@ -96,6 +97,7 @@ class FixtureAPI(ThreadingHTTPServer):
         self.home: Path | None = None
         self.pause = pause
         self.tool_result_received = threading.Event()
+        self.result_content: Any = None
         self.allow_reply = threading.Event()
         self.spill: Path | None = None
         self.spill_checked = False
@@ -114,7 +116,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(401)
             return
         if self.path.startswith("/v1/messages/count_tokens"):
-            self.reply(b'{"input_tokens":20}', "application/json")
+            # About four characters a token, so that Claude Code's token limit for a tool result can act.
+            count = {"input_tokens": int(self.headers["Content-Length"]) // 4}
+            self.reply(json.dumps(count).encode(), "application/json")
             return
         if self.path.split("?", 1)[0] != "/v1/messages":
             self.send_error(404)
@@ -136,6 +140,7 @@ class Handler(BaseHTTPRequestHandler):
                 if self.server.home.resolve() in spill.parents:
                     self.server.spill = spill
                     self.server.spill_checked = spill.is_file() and MARKER.encode() in spill.read_bytes()
+            self.server.result_content = result["content"]
             self.server.tool_result_received.set()
             if self.server.pause:
                 self.server.allow_reply.wait(20)

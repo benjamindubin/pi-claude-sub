@@ -59,7 +59,10 @@ class Mcp:
                                      stdout=subprocess.PIPE, text=True)
         self.n = 0
         self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})
-        self.request("tools/list", {})
+        listed = self.request("tools/list", {})
+        with OUT:
+            LOG.write(json.dumps({"type": "mcp_tools", "tools": listed.get("tools")}) + "\n")
+            LOG.flush()
 
     def request(self, method, params):
         self.n += 1
@@ -319,8 +322,10 @@ class ClaudeEndpoint:
         finally:
             conn.close()
 
-    def messages(self, messages: list[dict[str, Any]], **headers: str) -> Response:
-        body = {"model": MODEL, "stream": True, "max_tokens": 1000, "messages": messages, "tools": TOOLS}
+    def messages(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, **headers: str
+    ) -> Response:
+        body = {"model": MODEL, "stream": True, "max_tokens": 1000, "messages": messages, "tools": tools or TOOLS}
         path = "/v1/messages"
         if headers.get("x-pi-extension") == "1":
             path = f"/_pi/instance/{self.instance()}{path}"
@@ -500,6 +505,18 @@ class ClaudeSessionTest(unittest.TestCase):
                     self.assertEqual(response.stop_reason, "tool_use", response.error)
                     self.assertEqual(len(response.tool_uses), count)
                     self.assertLess(took, 6, f"the response took {took:.1f} s")
+
+    def test_every_tool_is_declared_with_the_largest_result_size_claude_code_allows(self) -> None:
+        other = {"name": "other", "description": "Another of Pi's tools.", "input_schema": {"type": "object"}}
+        with ClaudeEndpoint() as endpoint:
+            first = endpoint.messages([user("CALL-READ")], tools=[*TOOLS, other], **bound("sizes", 1))
+            self.assertEqual(first.stop_reason, "tool_use", first.error)
+            (listed,) = [m["tools"] for m in endpoint.sent() if m.get("type") == "mcp_tools"]
+        # 500,000 is where Claude Code 2.1.319 caps the annotation.
+        self.assertEqual(
+            {tool["name"]: tool.get("_meta") for tool in listed},
+            {tool["name"]: {"anthropic/maxResultSizeChars": 500_000} for tool in [*TOOLS, other]},
+        )
 
     def test_large_user_attached_and_tool_result_images_cross_endpoint_and_real_mcp_bridge(self) -> None:
         large_png = base64.b64encode(
