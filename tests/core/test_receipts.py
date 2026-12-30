@@ -895,6 +895,8 @@ WRITERS = {
     # The start supervisor: answers to the start path, and its child's report before it runs the endpoint.
     ("start_supervisor.py", "answer"): "JSON to the start path: a process id or a true flag",
     ("start_supervisor.py", "launch"): "the group marker byte, or the configured Python's path and the error",
+    # The question about the Keychain: its standard error carries fixed words, a call's name and macOS's error code.
+    ("keychain_question.py", "say"): "the usage line, a call's name and error code, or the framework's load error",
     # Process-table CLI helper: prints OS process rows, matching pids, or one process's fields when /bin/ps is denied.
     ("process_table.py", "main"): "process ids, states, or timestamps for setup and test helpers",
 }

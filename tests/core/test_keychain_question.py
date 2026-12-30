@@ -21,18 +21,20 @@ FILE = "/fixture/login.keychain-db"
 
 
 class Framework:
-    """Stands in for the Security framework: which Keychain was opened, and what its status call answers."""
+    """Stands in for the Security framework: which Keychain was opened, and what its two calls answer."""
 
-    def __init__(self, status: int = 0, code: int = 0) -> None:
-        self.status, self.code, self.opened = status, code, b""
+    def __init__(self, status: int = 0, code: int = 0, open_code: int = 0) -> None:
+        self.status, self.code, self.open_code = status, code, open_code
+        self.opened, self.asked = b"", 0
 
     def SecKeychainOpen(self, path: bytes, keychain: Any) -> int:
         self.opened = path
         keychain._obj.value = 867
-        return 0
+        return self.open_code
 
     def SecKeychainGetStatus(self, keychain: Any, status: Any) -> int:
         assert keychain.value == 867
+        self.asked += 1
         status._obj.value = self.status
         return self.code
 
@@ -59,6 +61,17 @@ class KeychainQuestionTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("-25294", said)
         self.assertNotIn("User interaction", said)
+
+    def test_a_keychain_that_cannot_be_opened_gives_the_error_code_and_its_status_is_not_asked(self) -> None:
+        framework = Framework(status=7, open_code=-25291)
+        code, said = self.ask(framework)
+        self.assertEqual(code, 1)
+        self.assertIn("SecKeychainOpen: error -25291", said)
+        self.assertEqual(framework.asked, 0)
+
+    def test_the_answer_never_names_the_file(self) -> None:
+        for framework in (Framework(status=6), Framework(code=-25294), Framework(open_code=-25291)):
+            self.assertNotIn("fixture", self.ask(framework)[1])
 
     def test_a_framework_that_cannot_be_loaded_gives_exit_1(self) -> None:
         with mock.patch.object(ctypes, "CDLL", side_effect=OSError("not here")), redirect_stderr(io.StringIO()) as said:

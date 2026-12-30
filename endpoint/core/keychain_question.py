@@ -36,11 +36,11 @@ def main(argv: list[str]) -> int:
     if code == 0:
         call, code = "SecKeychainGetStatus", security.SecKeychainGetStatus(keychain, ctypes.byref(status))
     if code != 0:
-        say(f"{call} {argv[1]}: error {code}")
+        say(f"{call}: error {code}")
         return 1
     if status.value & UNLOCKED:
         return 0
-    say(f"{argv[1]}: User interaction is not allowed.")
+    say("User interaction is not allowed.")
     return 36
 
 

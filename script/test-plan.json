@@ -235,7 +235,7 @@
         "python3",
         "-B"
       ],
-      "expect": 537
+      "expect": 539
     },
     {
       "name": "unit-py",
