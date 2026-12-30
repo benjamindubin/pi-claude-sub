@@ -134,6 +134,11 @@ if os.path.exists(os.path.join(HERE, "cannot-start")):
     emit({"type": "worker", "event": "error", "class": "startup", "reason": "the Agent SDK is not installed"})
     os._exit(2)
 
+with OUT:
+    LOG.write(json.dumps({"type": "environment", "max_mcp_output_tokens": os.environ.get("MAX_MCP_OUTPUT_TOKENS")})
+              + "\n")
+    LOG.flush()
+
 for line in sys.stdin:
     with OUT:
         LOG.write(line)
@@ -517,6 +522,14 @@ class ClaudeSessionTest(unittest.TestCase):
             {tool["name"]: tool.get("_meta") for tool in listed},
             {tool["name"]: {"anthropic/maxResultSizeChars": 500_000} for tool in [*TOOLS, other]},
         )
+
+    def test_claude_code_s_token_limit_does_not_cut_a_result_that_holds_an_image(self) -> None:
+        with ClaudeEndpoint() as endpoint:
+            response = endpoint.messages([user("SAY-HELLO")], **bound("tokens", 1))
+            self.assertEqual(response.stop_reason, "end_turn", response.error)
+            (limit,) = [m["max_mcp_output_tokens"] for m in endpoint.sent() if m.get("type") == "environment"]
+        # Claude Code takes this limit, not the declared size, for a result with an image in it.
+        self.assertEqual(limit, "500000")
 
     def test_large_user_attached_and_tool_result_images_cross_endpoint_and_real_mcp_bridge(self) -> None:
         large_png = base64.b64encode(
