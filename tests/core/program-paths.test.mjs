@@ -81,6 +81,63 @@ test("a program that <ENV>_SECURITY names is never the one in the opened folder"
   }
 });
 
+test("a program that <ENV>_SECURITY names is looked up on the PATH that is given, not on this process's", {
+  skip: process.platform !== "darwin",
+}, () => {
+  const home = tempDir("bridge-home-");
+  const own = tempDir("bridge-own-");
+  const given = tempDir("bridge-given-");
+  mkdirSync(join(home, "Library", "Keychains"), { recursive: true });
+  writeFileSync(join(home, "Library", "Keychains", "login.keychain-db"), "");
+  writeFileSync(join(own, "ask-keychain"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  writeFileSync(join(given, "ask-keychain"), "#!/bin/sh\necho 'User interaction is not allowed' >&2\nexit 36\n", {
+    mode: 0o755,
+  });
+  const asked = (/** @type {Record<string, string>} */ path) =>
+    endpoint.keychainState({ HOME: home, [`${ENV}_SECURITY`]: "ask-keychain", ...path }).state;
+  withEnv({ PATH: own }, () => {
+    assert.equal(asked({ PATH: given }), "locked", "the program on the given PATH answers");
+    assert.equal(asked({ PATH: home }), "unknown", "the given PATH holds no such program");
+    assert.equal(asked({}), "usable", "with no PATH given, this process's holds");
+  });
+});
+
+test("a program that <ENV>_SECURITY names is handed only the absolute entries of PATH", {
+  skip: process.platform !== "darwin",
+}, () => {
+  const opened = tempDir("bridge-opened-");
+  const chosen = tempDir("bridge-chosen-");
+  const handed = join(chosen, "handed");
+  const security = join(chosen, "security");
+  mkdirSync(join(opened, "Library", "Keychains"), { recursive: true });
+  writeFileSync(join(opened, "Library", "Keychains", "login.keychain-db"), "");
+  // The program starts another by its bare name, and the opened folder holds one of that name.
+  writeFileSync(security, `#!/bin/sh\necho "$PATH $BRIDGE_TEST_KEPT" > "${handed}"\nask-helper\n`, { mode: 0o755 });
+  writeFileSync(join(opened, "ask-helper"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  writeFileSync(join(chosen, "ask-helper"), "#!/bin/sh\necho 'User interaction is not allowed' >&2\nexit 36\n", {
+    mode: 0o755,
+  });
+  // A process of its own, because a process keeps the first answer.
+  const url = new URL("../../extensions/endpoint.ts", import.meta.url).href;
+  const code = `console.log(await (await import(${JSON.stringify(url)})).signInOnlyOnDesktop())`;
+  const ask = (/** @type {string} */ PATH) => {
+    const env = {
+      HOME: opened,
+      PATH,
+      BRIDGE_TEST_KEPT: "kept",
+      [`${ENV}_SECURITY`]: security,
+      [`${ENV}_SIGN_IN_FILES`]: "",
+    };
+    const args = ["--input-type=module", "--eval", code];
+    const result = spawnSync(process.execPath, args, { cwd: opened, encoding: "utf8", env });
+    assert.equal(result.status, 0, result.stderr);
+    return { locked: result.stdout.trim(), handed: readFileSync(handed, "utf8").trim() };
+  };
+  assert.deepEqual(ask(`:.:${chosen}:./bin:/usr/bin:`), { locked: "true", handed: `${chosen}:/usr/bin kept` });
+  // An empty PATH would mean the opened folder again.
+  assert.deepEqual(ask(".:"), { locked: "false", handed: "/usr/bin:/bin kept" });
+});
+
 test("the endpoint's Python loads no module from the opened folder", () => {
   const opened = tempDir("bridge-opened-");
   const ran = join(tempDir("bridge-ran-"), "ran");

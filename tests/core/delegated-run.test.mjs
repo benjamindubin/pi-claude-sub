@@ -119,7 +119,7 @@ async function runningEndpoint(identity = mine, status = {}, afterStatus = () =>
 const runner = join(home, "runner.mjs");
 writeFileSync(
   runner,
-  `import { rmSync } from "node:fs";
+  `import { copyFileSync, rmSync } from "node:fs";
 import { registerHooks } from "node:module";
 // As Pi does for a new conversation, "fresh" loads every file of the extension again.
 registerHooks({
@@ -129,6 +129,7 @@ registerHooks({
     return again && !found.url.includes("?") ? { ...found, url: found.url + "?fresh" } : found;
   },
 });
+const keptAnswer = Symbol.for(${JSON.stringify(`${CONFIG.package}.login-keychain-locked`)});
 const file = ${JSON.stringify(pathToFileURL(join(root, "extensions", "index.ts")).href)};
 let ext = await import(file);
 let handlers = {};
@@ -163,13 +164,20 @@ try {
 } catch (error) {
   result = { error: String(error?.message ?? error) };
 }
+if (process.env.BRIDGE_TEST_OLD_READING) {
+  // The session start's question has ended. The saved reading is old again and the kept answer has expired, so the
+  // reading below asks the Keychain itself.
+  await globalThis[keptAnswer]?.locked;
+  copyFileSync(process.env.BRIDGE_TEST_OLD_READING, process.env.${ENV}_STATE_DIR + "/usage.json");
+  delete globalThis[keptAnswer];
+}
 const usage = await ext.readUsage(process.env.BRIDGE_TEST_UNFORCED !== "1");
 result.usageObservedAt = usage?.observedAt ?? null;
 if (process.env.BRIDGE_TEST_LOCKS_LATER) {
   result.noticesWhileOpen = notices.length;
   rmSync(process.env.BRIDGE_TEST_LOCKS_LATER);
   // The kept answer has expired.
-  delete globalThis[Symbol.for(${JSON.stringify(`${CONFIG.package}.login-keychain-locked`)})];
+  delete globalThis[keptAnswer];
   handlers.turn_end({}, ctx);
 }
 // Background work the session start began (a refresh, a usage reading) has time to run.
@@ -527,11 +535,19 @@ test("a usage reading that arrives while the Keychain is asked about is used and
   const file = join(own, "usage.json");
   writeFileSync(file, JSON.stringify(reading));
   const now = Date.now();
+  const old = `${file}.old`;
+  writeFileSync(old, JSON.stringify(reading));
   const newer = `${file}.newer`;
   writeFileSync(newer, JSON.stringify({ ...reading, observedAt: now, checkedAt: now }));
   // The keychain is open, and the background service saves a reading before that answer comes.
-  const { env } = lockedKeychain(t, `cp "${newer}" "${file}"; exit 0`);
-  const run = await runExtension({ ...env, [`${ENV}_STATE_DIR`]: own, BRIDGE_TEST_UNFORCED: "1" });
+  const keychain = lockedKeychain(t, `cp "${newer}" "${file}"; exit 0`);
+  const run = await runExtension({
+    ...keychain.env,
+    [`${ENV}_STATE_DIR`]: own,
+    BRIDGE_TEST_UNFORCED: "1",
+    BRIDGE_TEST_OLD_READING: old,
+  });
+  assert.equal(keychain.asked(), 2, "the session start asks, and so does the reading the runner asks for");
   assert.equal(run.parsed.usageObservedAt, now, JSON.stringify(run.parsed));
   assert.doesNotMatch(callsMade(), /usage/);
 });
