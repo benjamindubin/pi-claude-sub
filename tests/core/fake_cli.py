@@ -11,6 +11,7 @@ A turn's command is the last `CMD:` in its prompt:
 
   CMD:ECHO              text `ECHO`, two model requests' usage, then the end of the turn
   CMD:TOOL NAME JSON    call Pi's tool NAME with arguments JSON, then text `GOT:<result text>` and the end
+  CMD:SPLIT NAME JSON   the same, and the text belongs to the model request that made the call
   CMD:TOOLS N           call `read` N times at once, then text `GOT:<n results>` and the end
   CMD:FILES             text that is how many files this program may open, then the end
   CMD:SLOW              wait 30 s, then end; meanwhile the process can be canceled
@@ -254,11 +255,12 @@ def main(argv: list[str]) -> int:
             emit({"type": "usage", "id": f"t{turn}-a", "usage": usage(1)})
             emit({"type": "usage", "id": f"t{turn}-b", "usage": usage(2)})
             emit({"type": "text", "text": "ECHO"})
-        elif command == "TOOL" and mcp is not None:
+        elif command in ("TOOL", "SPLIT") and mcp is not None:
             name, _, raw = rest.partition(" ")
             emit({"type": "usage", "id": f"t{turn}-a", "usage": usage(1)})
             result = tool_call(mcp, name, json.loads(raw or "{}"), f"toolu_fake_{turn}")
-            emit({"type": "usage", "id": f"t{turn}-b", "usage": usage(2)})
+            same = {"id": f"t{turn}-a", "usage": {**usage(1), "output_tokens": 9}}
+            emit({"type": "usage", **(same if command == "SPLIT" else {"id": f"t{turn}-b", "usage": usage(2)})})
             emit_tool_result(result)
         elif command == "TOOLS" and mcp is not None:
             n = int(rest or "2")

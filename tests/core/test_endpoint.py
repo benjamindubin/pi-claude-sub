@@ -54,6 +54,41 @@ class TokenNumbersTest(unittest.TestCase):
         self.assertEqual(consumed["output_tokens"], 3)
         self.assertEqual(consumed["cache_read_input_tokens"], 300)
 
+    def test_a_request_that_ends_in_the_next_response_counts_once(self) -> None:
+        with Endpoint() as endpoint:
+            first = endpoint.messages([user('CMD:SPLIT read {"path": "a"}')], tools=TOOLS, headers=bound("c1", 1))
+            call = first.tool_uses[0]
+            history = [
+                user('CMD:SPLIT read {"path": "a"}'),
+                {"role": "assistant", "content": [{**call, "input": {"path": "a"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"], "content": "AAA"}]},
+            ]
+            second = endpoint.messages(history, tools=TOOLS, headers=bound("c1", 2))
+            later = [
+                *history,
+                {"role": "assistant", "content": [{"type": "text", "text": "GOT:AAA"}]},
+                user("CMD:ECHO"),
+            ]
+            third = endpoint.messages(later, tools=TOOLS, headers=bound("c1", 3))
+        self.assertEqual(second.text, "GOT:AAA")
+        # Both responses say how large the context is.
+        for response in (first, second):
+            self.assertEqual(response.usage["input_tokens"], 10)
+            self.assertEqual(response.usage["cache_read_input_tokens"], 100)
+        self.assertEqual(second.usage["output_tokens"], 9)
+        # The second one adds only what the first had not reported, and names the part of its usage that is a repeat.
+        self.assertEqual([first.consumed["requests"], first.consumed["output_tokens"]], [1, 1])
+        self.assertNotIn("repeated", first.consumed)
+        repeated = second.consumed["repeated"]
+        self.assertEqual(
+            repeated,
+            {"input_tokens": 10, "output_tokens": 1, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 0},
+        )
+        self.assertEqual([second.consumed["requests"], second.consumed["output_tokens"]], [0, 8])
+        self.assertEqual([second.consumed["input_tokens"], second.consumed["cache_read_input_tokens"]], [0, 0])
+        self.assertEqual(third.consumed["requests"], 2)
+        self.assertNotIn("repeated", third.consumed)
+
     def test_context_usage_sets_response_usage_without_emitting_consumed_and_pairs_with_consumed_event(self) -> None:
         with Endpoint() as endpoint:
             ctx_only = endpoint.messages([user("CMD:CTXONLY")])

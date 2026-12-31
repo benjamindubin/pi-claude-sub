@@ -10,6 +10,7 @@ import { Session } from "node:inspector/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { local } from "../../extensions/local-request.ts";
 import { tempDir } from "./temp-dir.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -113,14 +114,17 @@ const server = createServer((request, response) => {
         });
       }
     }
+    const repeated = { input_tokens: 5, output_tokens: 1, cache_read_input_tokens: 90, cache_creation_input_tokens: 3 };
     send("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
     send("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hi" } });
     send("content_block_stop", { type: "content_block_stop", index: 0 });
     send("message_delta", {
       type: "message_delta",
       delta: { stop_reason: "end_turn" },
-      usage: { output_tokens: 1 },
-      [`${WIRE}_consumed`]: { input_tokens: 50, output_tokens: 7, requests: 3 },
+      usage: prompt.includes("SPLIT") ? { ...repeated, output_tokens: 9 } : { output_tokens: 1 },
+      [`${WIRE}_consumed`]: prompt.includes("SPLIT")
+        ? { input_tokens: 0, output_tokens: 8, requests: 0, repeated }
+        : { input_tokens: 50, output_tokens: 7, requests: 3 },
     });
     send("message_stop", { type: "message_stop" });
     response.end();
@@ -345,6 +349,19 @@ test("the total consumed reaches Pi as a diagnostic on the finished message", as
   assert.deepEqual(diagnostic?.details, { input_tokens: 50, output_tokens: 7, requests: 3 });
 });
 
+test("an answer that goes on with a counted request adds only the rest, and keeps the size of the context", async () => {
+  // The output costs 3 each, because the whole prompt is longer than 50 tokens.
+  const cost = { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 };
+  const priced = { ...model, cost: { ...cost, tiers: [{ ...cost, output: 3, inputTokensAbove: 50 }] } };
+  const events = await drain(provider.streamSimple(priced, context("SPLIT"), { sessionId: "conversation-1" }));
+  const { usage, diagnostics } = events.find((e) => e.type === "done").message;
+  assert.deepEqual([usage.input, usage.output, usage.cacheRead, usage.cacheWrite], [0, 8, 0, 0]);
+  assert.equal(usage.totalTokens, 107);
+  assert.ok(Math.abs(usage.cost.total - 24 / 1e6) < 1e-12, `${usage.cost.total}`);
+  const told = diagnostics.find((/** @type {any} */ d) => d.type === `${CONFIG.package}-consumed`);
+  assert.deepEqual(told.details, { input_tokens: 0, output_tokens: 8, requests: 0 });
+});
+
 test("a CLI error reaches Pi as its own readable line, not as JSON", async () => {
   for (const [prompt, expected] of [
     ["SSEERROR", "The CLI failed: overloaded."],
@@ -392,10 +409,58 @@ async function waitUntil(check, signal) {
   }
 }
 
-const cancelRequests = () => seen.filter((r) => r.path === "/v1/conversation/cancel");
+/** The body of each cancel, noted when the extension sends it and not when it arrives, so a slow computer hides none.
+ * @type {any[]} */
+const cancelsSent = [];
+/** The cancels whose answer has not come yet. @type {Set<Promise<unknown>>} */
+const cancelsOpen = new Set();
+const sendLocal = local.fetch;
+local.fetch = (url, options) => {
+  const answer = sendLocal(url, options);
+  if (url.endsWith("/v1/conversation/cancel")) {
+    cancelsSent.push(JSON.parse(options?.body ?? "null"));
+    /** @type {Promise<unknown>} */
+    const done = answer
+      .then(
+        () => {},
+        () => {},
+      )
+      .finally(() => cancelsOpen.delete(done));
+    cancelsOpen.add(done);
+  }
+  return answer;
+};
+
+/** Wait until every cancel has its answer, and what the extension does with an answer has run. A cancel that follows
+ * from another one is waited for too. */
+async function cancelsAnswered() {
+  do {
+    await Promise.all(cancelsOpen);
+    await new Promise((resolve) => setImmediate(resolve));
+  } while (cancelsOpen.size > 0);
+}
+
+/** The body of each cancel the endpoint took: the stand-in refuses one for another instance. */
+const cancelsReceived = () => seen.filter((r) => r.path === "/v1/conversation/cancel").map((r) => r.body);
+
+/** Where both lists stand once no earlier cancel is on its way. */
+async function cancelsSoFar() {
+  await cancelsAnswered();
+  return { sent: cancelsSent.length, received: cancelsReceived().length };
+}
+
+/** The cancels sent after `start`, each of which must also have reached the endpoint with its body.
+ * @param {{ sent: number, received: number }} start
+ */
+async function cancelsSince(start) {
+  await cancelsAnswered();
+  const sent = cancelsSent.slice(start.sent);
+  assert.deepEqual(cancelsReceived().slice(start.received), sent, "the endpoint must receive each cancel that is sent");
+  return sent;
+}
 
 test("an abort between endpoint readiness and the model request still cancels the conversation on the bridge", async (t) => {
-  const beforeCancels = cancelRequests().length;
+  const beforeCancels = await cancelsSoFar();
   const controller = new AbortController();
   const events = await drain(
     provider.streamSimple(model, context("BETWEEN-STEPS"), {
@@ -408,13 +473,13 @@ test("an abort between endpoint readiness and the model request still cancels th
     }),
   );
   assert.ok(events.some((e) => e.type === "error"));
-  await waitUntil(() => cancelRequests().length > beforeCancels, t.signal);
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(cancelRequests().length, beforeCancels + 1);
-  const cancel = cancelRequests().at(-1);
-  assert.equal(cancel?.body?.conversation, "conversation-1");
-  assert.equal(cancel?.body?.reason, "abort");
-  assert.equal(typeof cancel?.body?.generation, "number");
+  await waitUntil(() => cancelsSent.length > beforeCancels.sent, t.signal);
+  const sent = await cancelsSince(beforeCancels);
+  assert.equal(sent.length, 1);
+  const [cancel] = sent;
+  assert.equal(cancel?.conversation, "conversation-1");
+  assert.equal(cancel?.reason, "abort");
+  assert.equal(typeof cancel?.generation, "number");
 });
 
 const inspector = new Session();
@@ -526,7 +591,7 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
   {
     const controller = new AbortController();
     const before = getEventListeners(controller.signal, "abort").length;
-    const beforeCancels = cancelRequests().length;
+    const beforeCancels = await cancelsSoFar();
     const { ref, control, stream } = startTracked("HOLD-CLEANUP-ABORT", {
       sessionId: "conversation-1",
       signal: controller.signal,
@@ -543,16 +608,16 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
     );
     controller.abort();
     await finished;
-    await waitUntil(() => cancelRequests().length > beforeCancels, t.signal);
-    await new Promise((r) => setTimeout(r, 50));
-    assert.equal(cancelRequests().length, beforeCancels + 1, "abort during a request must send one cancel");
+    await waitUntil(() => cancelsSent.length > beforeCancels.sent, t.signal);
+    const generation = Number(lastMessage()?.headers["x-pi-generation"]);
+    const expected = [{ conversation: "conversation-1", generation, reason: "abort" }];
+    assert.deepEqual(await cancelsSince(beforeCancels), expected, "abort during a request must send one cancel");
     assert.equal(getEventListeners(controller.signal, "abort").length, before, "aborted request leaked listeners");
     assert.equal(await collectContext(ref, control, t.signal), true, "aborted request retained context");
     handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
-    await new Promise((r) => setTimeout(r, 50));
-    assert.equal(
-      cancelRequests().length,
-      beforeCancels + 1,
+    assert.deepEqual(
+      await cancelsSince(beforeCancels),
+      expected,
       "aborted settlement after an in-flight abort must not send a second cancel",
     );
   }
@@ -579,20 +644,16 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
 test("an aborted agent settlement after a completed turn cancels the held conversation once", async (t) => {
   await drain(provider.streamSimple(model, context("HELD-TOOL-TURN"), { sessionId: "conversation-1" }));
   const generation = Number(lastMessage()?.headers["x-pi-generation"]);
-  const beforeCancels = cancelRequests().length;
+  const beforeCancels = await cancelsSoFar();
   assert.equal(typeof handlers.agent_settled, "function", "agent_settled handler must be registered");
   handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(cancelRequests().length, beforeCancels);
+  assert.deepEqual(await cancelsSince(beforeCancels), []);
   handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
-  await waitUntil(() => cancelRequests().length > beforeCancels, t.signal);
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(cancelRequests().length, beforeCancels + 1, "aborted settlement must send one cancel");
-  const cancel = cancelRequests().at(-1);
-  assert.deepEqual(cancel?.body, { conversation: "conversation-1", generation, reason: "abort" });
+  await waitUntil(() => cancelsSent.length > beforeCancels.sent, t.signal);
+  const expected = [{ conversation: "conversation-1", generation, reason: "abort" }];
+  assert.deepEqual(await cancelsSince(beforeCancels), expected, "aborted settlement must send one cancel");
   handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(cancelRequests().length, beforeCancels + 1, "repeated aborted settlement must not cancel again");
+  assert.deepEqual(await cancelsSince(beforeCancels), expected, "repeated aborted settlement must not cancel again");
 });
 
 test.after(() => {
