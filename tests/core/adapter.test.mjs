@@ -392,8 +392,10 @@ async function waitUntil(check, signal) {
   }
 }
 
+const cancelRequests = () => seen.filter((r) => r.path === "/v1/conversation/cancel");
+
 test("an abort between endpoint readiness and the model request still cancels the conversation on the bridge", async (t) => {
-  const beforeCancels = seen.filter((r) => r.path === "/v1/conversation/cancel").length;
+  const beforeCancels = cancelRequests().length;
   const controller = new AbortController();
   const events = await drain(
     provider.streamSimple(model, context("BETWEEN-STEPS"), {
@@ -406,8 +408,10 @@ test("an abort between endpoint readiness and the model request still cancels th
     }),
   );
   assert.ok(events.some((e) => e.type === "error"));
-  await waitUntil(() => seen.filter((r) => r.path === "/v1/conversation/cancel").length > beforeCancels, t.signal);
-  const cancel = [...seen].reverse().find((r) => r.path === "/v1/conversation/cancel");
+  await waitUntil(() => cancelRequests().length > beforeCancels, t.signal);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cancelRequests().length, beforeCancels + 1);
+  const cancel = cancelRequests().at(-1);
   assert.equal(cancel?.body?.conversation, "conversation-1");
   assert.equal(cancel?.body?.reason, "abort");
   assert.equal(typeof cancel?.body?.generation, "number");
@@ -421,13 +425,12 @@ inspector.connect();
  * @param {AbortSignal} [signal]
  */
 async function collectContext(ref, signal) {
-  for (let attempt = 0; attempt < 20; attempt++) {
+  while (ref.deref() !== undefined) {
+    if (signal?.aborted) return false;
     await new Promise((r) => setImmediate(r));
     await inspector.post("HeapProfiler.collectGarbage");
-    if (ref.deref() === undefined) return true;
-    if (signal?.aborted) return false;
   }
-  return ref.deref() === undefined;
+  return true;
 }
 
 /** Start one streamSimple request whose context object is held only via WeakRef in the caller.
@@ -467,11 +470,11 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
     assert.equal(await collectContext(ref, t.signal), true, `${kind} retained context`);
   }
 
-  // 3. Abort during a held request (also confirms cancel still reaches the bridge)
+  // 3. Abort during a held request (also confirms one cancel reaches the bridge, even after agent_settled)
   {
     const controller = new AbortController();
     const before = getEventListeners(controller.signal, "abort").length;
-    const beforeCancels = seen.filter((r) => r.path === "/v1/conversation/cancel").length;
+    const beforeCancels = cancelRequests().length;
     const { ref, stream } = startTracked("HOLD-CLEANUP-ABORT", {
       sessionId: "conversation-1",
       signal: controller.signal,
@@ -488,7 +491,16 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
     );
     controller.abort();
     await finished;
-    await waitUntil(() => seen.filter((r) => r.path === "/v1/conversation/cancel").length > beforeCancels, t.signal);
+    await waitUntil(() => cancelRequests().length > beforeCancels, t.signal);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(cancelRequests().length, beforeCancels + 1, "abort during a request must send one cancel");
+    handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(
+      cancelRequests().length,
+      beforeCancels + 1,
+      "aborted settlement after an in-flight abort must not send a second cancel",
+    );
     assert.equal(getEventListeners(controller.signal, "abort").length, before, "aborted request leaked listeners");
     assert.equal(await collectContext(ref, t.signal), true, "aborted request retained context");
   }
@@ -512,15 +524,20 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
 test("an aborted agent settlement after a completed turn cancels the held conversation once", async (t) => {
   await drain(provider.streamSimple(model, context("HELD-TOOL-TURN"), { sessionId: "conversation-1" }));
   const generation = Number(lastMessage()?.headers["x-pi-generation"]);
-  const beforeCancels = seen.filter((r) => r.path === "/v1/conversation/cancel").length;
+  const beforeCancels = cancelRequests().length;
   assert.equal(typeof handlers.agent_settled, "function", "agent_settled handler must be registered");
   handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
   await new Promise((r) => setTimeout(r, 50));
-  assert.equal(seen.filter((r) => r.path === "/v1/conversation/cancel").length, beforeCancels);
+  assert.equal(cancelRequests().length, beforeCancels);
   handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
-  await waitUntil(() => seen.filter((r) => r.path === "/v1/conversation/cancel").length > beforeCancels, t.signal);
-  const cancel = [...seen].reverse().find((r) => r.path === "/v1/conversation/cancel");
+  await waitUntil(() => cancelRequests().length > beforeCancels, t.signal);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cancelRequests().length, beforeCancels + 1, "aborted settlement must send one cancel");
+  const cancel = cancelRequests().at(-1);
   assert.deepEqual(cancel?.body, { conversation: "conversation-1", generation, reason: "abort" });
+  handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(cancelRequests().length, beforeCancels + 1, "repeated aborted settlement must not cancel again");
 });
 
 test.after(() => {
