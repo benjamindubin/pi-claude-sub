@@ -275,7 +275,9 @@ class EndpointServer(ThreadingHTTPServer):
 
     def server_bind(self) -> None:
         TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address[:2]
+        addr = self.socket.getsockname()
+        self.server_name = str(addr[0])
+        self.server_port = int(addr[1])
 
 
 def endpoint(args: list[str]) -> int:
