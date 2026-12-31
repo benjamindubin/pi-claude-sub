@@ -37,6 +37,7 @@ Neutral events a connector puts on `Session.queue`:
   ("progress", dict)            the CLI is retrying a refused model request: the attempt, the limit and the wait
   ("rate-limit", dict)          the account's allowance as the CLI last reported it, for the receipt
   ("end", None)                 the turn ended
+  ("resume-failed", str)        a resumed session failed before any output reached Pi; fall back to a fresh session
   ("fail", {message, outcome, detail})   the turn is an error to Pi; the session ends
   ("exit", status)              the CLI process ended
 The MCP bridge adds ("call", call) for each tool call it holds, and ("bridge-failed", message) when it cannot
@@ -95,6 +96,12 @@ exactly a one-shot provider's. Steering below is used by connectors that set it:
     afterwards. Cancellation reaches only sessions bound to the same conversation, so one Pi session
     cannot cancel another's, and a late cancel cannot stop the replacement a newer request
     started. It exists because an abort while Pi runs a held tool has no HTTP response to end.
+  * Delegated requests and resume hooks. A delegated Pi sends `x-pi-delegated: 1` (and an
+    endpoint started with `PI_DELEGATED_RUN=1` marks every request delegated) on `Session.delegated`.
+    When a later-turn session ends a turn cleanly, the core calls `Connector.turn_finished(session, accepted)`.
+    A connector whose resumed session fails before sending any output to Pi may raise `ResumeFailed`
+    or queue `("resume-failed", reason)` so `Provider.messages` starts one fresh fallback session
+    (`Session.no_resume = True`) in the same response.
   * Lifetime. Pi renews owned sessions through POST /_pi/instance/<instance>/v1/conversation/heartbeat every 15
     minutes. Bound sessions expire only after 24 hours without owner contact; the configured
     idle timeout applies to unbound clients.
@@ -514,6 +521,10 @@ class NoOverageRefused(ProviderError):
     def __init__(self, reason: str):
         super().__init__(429, NO_OVERAGE_ERROR["type"], no_overage_text(reason), outcome=NO_OVERAGE_OUTCOME)
         self.reason = reason
+
+
+class ResumeFailed(Exception):
+    """A resumed session failed before sending output to Pi, so the request falls back to a fresh session."""
 
 
 class SystemExit2(Exception):
@@ -1217,6 +1228,9 @@ class Connector:
         (SystemExit2), or log what is missing and let the endpoint start, so that each request it cannot serve
         is refused with the reason and the fix, and the endpoint serves the moment the dependency is installed."""
 
+    def on_startup(self, state_dir: Path) -> None:
+        """Run startup housekeeping for `state_dir` once the endpoint's state folder is ready."""
+
     def models(self) -> tuple[Any, ...]:
         raise NotImplementedError
 
@@ -1372,6 +1386,13 @@ class Connector:
         return fields for the receipt's `steers` row."""
         raise ProviderError(500, "api_error", f"{self.provider_id} takes no steering")
 
+    def turn_finished(self, session: Session, accepted: list[Any]) -> None:
+        """Called once a later-turn session finishes an answer cleanly, with its accepted normalized history."""
+
+    def can_fallback_resume(self, session: Session) -> bool:
+        """Whether a bridge disconnect before any output may fall back to a fresh session."""
+        return False
+
     def status_fields(self, session: Session) -> dict[str, Any]:
         """Connector fields for this session's row in /status."""
         return {}
@@ -1389,6 +1410,9 @@ class Connector:
             proc.wait(timeout=PROCESS_STOP_SECONDS if outcome == "end_turn" else 0.2)
         except subprocess.TimeoutExpired:
             kill_group(proc)
+
+    def close_session(self, session: Session, outcome: str) -> None:
+        """Release connector resources owned by `session`, even when no native process ever started."""
 
 
 # The end of the CLI's own standard error goes in each receipt, so a failed start (a tool server that connected
@@ -2101,6 +2125,12 @@ class Session:
         self.requested = body.get("model")
         # Whether the request this session serves forbids billable overage (bind).
         self.no_overage = False
+        # Whether the request came from a delegated run (PI_DELEGATED_RUN=1 or x-pi-delegated: 1).
+        self.delegated = False
+        # True on the fresh fallback session after a resume attempt failed before any output.
+        self.no_resume = False
+        # True while a resumed session is running its initial resumed turn before its first clean end_turn.
+        self.resuming = False
         self.effort = request_effort(body)
         self.controls = self.connector.request_controls(body)
         self.model = model
@@ -2308,7 +2338,7 @@ class Session:
             if self.closed:
                 return
             self.bridge_error = message
-            defer = eof and (self.one_shot or not self.connector.later_turns) and self.state != "held"
+            defer = eof and (self.one_shot or self.resuming or not self.connector.later_turns) and self.state != "held"
         if defer:
             # MCP and stdout have separate readers. Give already-written completion
             # output a bounded drain before publishing failure behind it in the FIFO.
@@ -3206,12 +3236,18 @@ class Session:
     # -- one HTTP response -----------------------------------------------------------
 
     def bind(
-        self, conversation: Any, generation: Any, owner: tuple[int, int] | None = None, no_overage: bool = False
+        self,
+        conversation: Any,
+        generation: Any,
+        owner: tuple[int, int] | None = None,
+        no_overage: bool = False,
+        delegated: bool = False,
     ) -> None:
-        """Record the Pi conversation, the request generation and the Pi process this session now serves, and whether
-        that request forbids billable overage."""
+        """Record the Pi conversation, the request generation and the Pi process this session now serves, whether
+        that request forbids billable overage, and whether it came from a delegated run."""
         with self.lock:
             self.no_overage = no_overage
+            self.delegated = delegated
         if owner is not None:
             with self.lock:
                 self.owner = owner
@@ -3996,8 +4032,25 @@ class Session:
                     threading.Thread(target=self.close, args=("end_turn",), daemon=True).start()
                 return
             elif kind == "bridge-failed":
+                if (
+                    self.resuming
+                    and not started
+                    and not pending
+                    and handed == 0
+                    and self.connector.can_fallback_resume(self)
+                ):
+                    raise ResumeFailed(str(item[1] or "bridge closed while resuming"))
                 self.close("client-disconnected", item[1])
                 self.error(out, item[1])
+                return
+            elif kind == "resume-failed":
+                if self.closed and self.connector.conversation_control:
+                    return
+                reason = str(item[1] or "resume failed")
+                if not started and not pending and handed == 0:
+                    raise ResumeFailed(reason)
+                self.error(out, reason)
+                self.close("error", reason)
                 return
             elif kind == "fail":
                 if self.closed and self.connector.conversation_control:
@@ -4043,6 +4096,7 @@ class Session:
                 return
             self.accepted = normalized_messages(messages) + streamed
             self.state = "idle"
+            self.resuming = False
             self.last_activity = time.monotonic()
             self._confirm_carried_steers_locked()
             self.next_inference += 1
@@ -4055,10 +4109,12 @@ class Session:
                 if not r["complete"] and r["result_id"] != REPLAY_HISTORY_PART and (not r["replayed"] or r["reading"])
             ]
             self.receipt["incomplete_results"] = incomplete
+            accepted_snapshot = list(self.accepted)
             snapshot = copy.deepcopy(self.receipt)
             number = self.receipts.number()
         if incomplete:
             log(f"{self.id}: the turn ended before delivery of every part of {incomplete} was confirmed")
+        self.connector.turn_finished(self, accepted_snapshot)
         self.receipts.write(snapshot, number, quiet=True)
 
     def error(self, out: Sse, message: str, fields: dict[str, Any] | None = None, kind: str = "api_error") -> bool:
@@ -4191,6 +4247,7 @@ class Session:
         )
         steps: tuple[tuple[str, Callable[[], None]], ...] = (
             *first,
+            ("release connector resources", lambda: self.connector.close_session(self, outcome)),
             ("close the bridge connection", self._close_bridge),
             ("write the receipt", lambda: self._write_final_receipt(outcome, error)),
             ("remove the session folder", self._remove_folder),
@@ -4626,9 +4683,17 @@ def pi_binding(headers: Any) -> tuple[Any, ...]:
     return conversation, generation
 
 
+DELEGATED_HEADER = "x-pi-delegated"
+
+
 def from_extension(headers: Any) -> bool:
     """Whether the request carries the package's extension marker (`x-pi-extension: 1`)."""
     return headers is not None and headers.get(EXTENSION_HEADER) == "1"
+
+
+def from_delegated(headers: Any) -> bool:
+    """Whether this request belongs to a delegated run (`PI_DELEGATED_RUN=1` or `x-pi-delegated: 1`)."""
+    return os.environ.get("PI_DELEGATED_RUN") == "1" or (headers is not None and headers.get(DELEGATED_HEADER) == "1")
 
 
 # Subscription overage. A request with X-Pi-Subscription-No-Overage forbids billable overage (extra usage, credits):
@@ -4987,6 +5052,7 @@ class Provider:
         # A call the extension's marker names but no conversation owns: its session has no later
         # turn to wait for.
         owner = pi_owner(getattr(handler, "headers", None))
+        delegated = from_delegated(getattr(handler, "headers", None))
         one_shot = (
             connector.conversation_control
             and conversation is None
@@ -5136,14 +5202,14 @@ class Provider:
                     else:
                         match.continuation_ids = set(answered)
                         match.last_activity = time.monotonic()
-                        match.bind(conversation, generation, owner, no_overage)
+                        match.bind(conversation, generation, owner, no_overage, delegated=delegated)
             if taken is not None:
                 with taken.lock:
                     if taken.closed or taken.state != "idle":
                         taken = None
                     else:
                         taken.state = "running"
-                        taken.bind(conversation, generation, owner, no_overage)
+                        taken.bind(conversation, generation, owner, no_overage, delegated=delegated)
             for session in stale:
                 session.mark_ending("replaced")
         for session in stale:
@@ -5232,47 +5298,84 @@ class Provider:
         self._check_new_session()
         launch = connector.launch()
         model = {**model, "identity": connector.expected_identity(model, launch)}
-        with self.lock:
-            # A drain and a new turn's admission take the same lock. A turn admitted first finishes on this endpoint.
-            self._check_new_session()
-            # Allocation and registration share stop's snapshot lock. Even the run folder
-            # belongs to a session stop can see before this request releases the lock.
-            session = Session(self, connector, body, model, launch, one_shot)
-            session.bind(conversation, generation, owner, no_overage)
-            # A cancel that arrived while this request was being set up is seen here, under
-            # the same lock cancel() takes, so the session is either registered in time to be
-            # ended by it or never started.
-            late = (
-                conversation is not None
-                and generation is not None
-                and generation <= self.canceled.get(conversation, -1)
-            )
-            # A late-canceled allocation is owned until close removes it, too.
-            self.sessions[session.id] = session
-        if late:
-            session.close("canceled", "Pi canceled this request while it was starting")
-            raise ProviderError(
-                409,
-                "invalid_request_error",
-                "Pi canceled this request before it started",
-            )
-        try:
-            connector.prepare_notice(session, notice, direct=not messages, client_version=notice_client)
-            session.start(body, launch)
-        except ProviderError as exc:
-            session.close(exc.outcome, str(exc))
-            raise
-        except Exception as exc:
-            session.close("error", f"{type(exc).__name__}: {exc}")
-            if isinstance(exc, OSError) and exc.errno in (errno.EMFILE, errno.ENFILE):
-                log(f"{session.id}: {connector.label} did not start: {exc}")
-                raise ProviderError(500, "api_error", self.too_many_open_files) from exc
-            raise ProviderError(500, "api_error", f"{connector.label} did not start: {exc}") from exc
-        if conversation is not None:
-            # The conversation's earlier sessions are superseded by this one: its model,
-            # controls or history changed, so they can serve no further request.
-            self._end_conversation(conversation, "superseded", except_session=session)
-        self._pump(session, out, messages)
+        for attempt in range(2):
+            no_resume = attempt > 0
+            try:
+                with self.lock:
+                    # A drain and a new turn's admission take the same lock; admitted turns finish here.
+                    self._check_new_session()
+                    # Allocation and registration share stop's snapshot lock. Even the run folder
+                    # belongs to a session stop can see before this request releases the lock.
+                    session = Session(self, connector, body, model, launch, one_shot)
+                    session.no_resume = no_resume
+                    session.bind(conversation, generation, owner, no_overage, delegated=delegated)
+                    # A cancel that arrived while this request was being set up is seen here, under
+                    # the same lock cancel() takes, so the session is either registered in time to be
+                    # ended by it or never started.
+                    late = (
+                        conversation is not None
+                        and generation is not None
+                        and generation <= self.canceled.get(conversation, -1)
+                    )
+                    # A late-canceled allocation is owned until close removes it, too.
+                    self.sessions[session.id] = session
+            except ProviderError as exc:
+                if out.begun:
+                    out.terminal_error({"type": "error", "error": {"type": exc.kind, "message": one_line(str(exc))}})
+                    return
+                raise
+            if late:
+                session.close("canceled", "Pi canceled this request while it was starting")
+                if out.begun:
+                    session.error(out, "Pi canceled this request before it started", kind="invalid_request_error")
+                    return
+                raise ProviderError(
+                    409,
+                    "invalid_request_error",
+                    "Pi canceled this request before it started",
+                )
+            try:
+                connector.prepare_notice(session, notice, direct=not messages, client_version=notice_client)
+                session.start(body, launch)
+            except ResumeFailed as exc:
+                session.close("resume-failed", str(exc))
+                if not no_resume:
+                    log(f"{session.id}: resume failed ({exc}); starting a fresh session")
+                    continue
+                if out.begun:
+                    session.error(out, str(exc))
+                    return
+                raise ProviderError(500, "api_error", str(exc)) from exc
+            except ProviderError as exc:
+                session.close(exc.outcome, str(exc))
+                if out.begun:
+                    session.error(out, str(exc), kind=exc.kind)
+                    return
+                raise
+            except Exception as exc:
+                session.close("error", f"{type(exc).__name__}: {exc}")
+                if isinstance(exc, OSError) and exc.errno in (errno.EMFILE, errno.ENFILE):
+                    log(f"{session.id}: {connector.label} did not start: {exc}")
+                    message = self.too_many_open_files
+                else:
+                    message = f"{connector.label} did not start: {exc}"
+                if out.begun:
+                    session.error(out, message)
+                    return
+                raise ProviderError(500, "api_error", message) from exc
+            if conversation is not None:
+                # The conversation's earlier sessions are superseded by this one: its model,
+                # controls or history changed, so they can serve no further request.
+                self._end_conversation(conversation, "superseded", except_session=session)
+            try:
+                self._pump(session, out, messages)
+            except ResumeFailed as exc:
+                session.close("resume-failed", str(exc))
+                if not no_resume:
+                    log(f"{session.id}: resume failed ({exc}); starting a fresh session")
+                    continue
+                session.error(out, str(exc))
+            return
 
     @staticmethod
     def _all_result_ids(messages: list[Any]) -> set[Any]:
@@ -5286,6 +5389,8 @@ class Provider:
     def _pump(self, session: Session, out: Sse, messages: list[Any]) -> None:
         try:
             session.pump(out, messages)
+        except ResumeFailed:
+            raise
         except OSError:
             session.close("client-disconnected")
         except ProviderError as exc:
@@ -6885,6 +6990,8 @@ def serve(args: argparse.Namespace, connectors: list[Any]) -> int:
     if removed_sockets:
         noun = "folder" if removed_sockets == 1 else "folders"
         log(f"removed {removed_sockets} orphaned socket {noun} under {socket_root}")
+    for connector in connectors:
+        connector.on_startup(folder)
     open_files = allow_open_files()
     provider = Provider(
         folder,

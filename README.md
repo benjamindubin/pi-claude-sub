@@ -64,6 +64,7 @@ If the models are missing or a request fails, run `script/setup --check` in the 
 - **Costs.** Pi shows what each answer would have cost through the API. That's only an estimate for comparison, because your requests use your plan. pi-claude-sub never gives Claude Code an API key. If Claude Code isn't signed in to a Claude plan, the request stops with an error.
 - **At a limit.** The error names the limit and when it resets, if Claude Code reports them. If your account has usage credits, which Anthropic bills on top of your plan, pi-claude-sub stops before spending them. Claude Code reports credit use only after a request, so one request can still be charged. You can [choose to continue on credits](docs/settings.md).
 - **What runs in the background.** Pi windows share a small local server, called the endpoint, that talks to Claude Code. Pi starts it when a window opens, and it stops [soon after the last one closes](docs/reference.md#when-it-starts-and-stops). On macOS you can [keep it running](docs/settings.md#background-service).
+- **Resuming after restarts.** By default, Claude Code saves no conversation transcripts, and a restarted endpoint or Pi window replays Pi's history into a new Claude Code process. You can [turn on `resumeSessions`](docs/settings.md) so restarts reuse Claude's saved session instead.
 - **Who can use it.** The endpoint accepts connections only from this computer, but it doesn't ask for a password. Any program or user account on the computer can send requests that use your plan, so don't run it on a computer you share with people you don't trust.
 - **Shorter prompts.** By default, pi-claude-sub leaves Pi's list of its own documentation files out of the prompt for these models, which saves tokens. You can [turn that off](docs/settings.md) too.
 
@@ -116,7 +117,7 @@ script/setup --uninstall
 
 Run this before you delete the folder. It removes the package from Pi, its settings and saved data, and the background service if you installed it. Add `--keep-settings` to keep your settings. If you cloned the repository, the folder stays, and you can then delete it. If you installed from npm, run the command in the folder that `pi list` shows.
 
-If a reply is still running, setup says what it kept. Run the command again when the reply ends. The reference page covers [what else can hold it up](docs/reference.md#uninstall).
+Any transcripts Claude Code saved under `~/.claude/projects/` while `resumeSessions` was on stay after an uninstall. If a reply is still running, setup says what it kept. Run the command again when the reply ends. The reference page covers [what else can hold it up](docs/reference.md#uninstall).
 
 ## Works well with
 

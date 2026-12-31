@@ -16,6 +16,7 @@ The settings file is `pi-claude-sub.json` in Pi's agent folder: `~/.pi/agent`, o
 | `loginExpiryWarnDays` | `7` | Days before your sign-in expires to warn in `script/setup --check` and the status line. Accepts non-negative integers; `0` disables the warning |
 | `systemCertificates` | `true` | With `true`, Claude Code trusts its own list of certificate authorities and the ones your system trusts. With `false`, it uses only its own list and does not search the macOS Keychain for certificates when it starts |
 | `askLockedKeychain` | `false` | With `false`, a Pi that cannot open the macOS login Keychain, as over SSH, uses the saved model list and plan usage and does not ask Claude Code for new ones. With `true`, it asks each time, and macOS opens a password prompt that nobody can answer for each refused request |
+| `resumeSessions` | `false` | With `false`, Claude Code saves no transcripts and each new process starts fresh from Pi's history. With `true`, the bridge lets Claude Code save every bound conversation outside a delegated run (`pi -p` included) and resumes a saved session in a new process when the conversation, account, Claude Code version, model, controls, system prompt, tools, and history prefix all match |
 | `serviceExitTimeoutSeconds` | `86400` | Seconds setup waits for the job's turns before unload, including turns on verified private workers. Also the grace period launchd gives all the job's workers during unload. Accepts integers from 1 to 2,147,483,647 |
 
 Setup asks nothing. When the file is missing or its `docsTrim` is not `true` or `false`, setup saves the default, and on later runs it keeps the value in the file. Setup changes only `docsTrim` and keeps every other key. Two options change what it saves:
@@ -30,6 +31,7 @@ A change to the file takes effect at these times:
 - `allowPaidCredits`: with the next request.
 - `askLockedKeychain`: with the next model list or usage reading.
 - `systemCertificates`: with the next conversation. A running one keeps what it started with.
+- `resumeSessions`: when the next new Claude Code process starts, and when the next turn finishes.
 - `usageReserve` and `loginExpiryWarnDays`: with the next usage reading.
 - `usageRefreshSeconds`: at the background service's next refresh.
 - `serviceExitTimeoutSeconds`: when you run `script/setup --service` again.
@@ -39,6 +41,8 @@ A change to the file takes effect at these times:
 Claude Code reports credit use only after a request, so one request can be charged before the bridge stops. Requests that are already running at that moment can be charged too. To rule out every charge, turn usage credits off in your Claude account.
 
 `systemCertificates` can stop a rare hang on a Mac. When Claude Code starts, it asks macOS for the system's certificates. If the Keychain holds a smart card or a key in the Secure Enclave, macOS can leave that question unanswered, and Claude Code then waits until `PI_CLAUDE_SUB_SILENCE_SECONDS` ends the turn. We saw this when many runs started at the same moment. Set the value to `false` to avoid it. Keep `true` when your company or a proxy adds its own certificate to your system, because requests would fail without it. Any value other than `false` counts as `true`.
+
+`resumeSessions` keeps Claude's prompt cache warm across worker and endpoint restarts. Any value other than `true` counts as `false`. With `true`, every bound conversation outside a delegated run (`pi -p` included) lets Claude Code save session transcripts under `~/.claude/projects/` and saves a digest-only note under `resumes/` in the state folder. Delegated runs (`PI_DELEGATED_RUN=1`) and one-shot requests never save or resume sessions. See [Resuming saved sessions](reference.md#resuming-saved-sessions) for the matching rule and fallback behavior.
 
 `usageReserve` tells other packages how much of your plan to leave unused. The bridge passes it on with each usage reading and does not enforce it. The value is a non-empty list of rows. Each row has a unique positive integer `seconds` and a `percent` from 0 to 100. For example, `{"usageReserve": [{"seconds": 3600, "percent": 20}]}` asks other packages to leave 20 percent for the last hour. The bridge omits an invalid table, and `script/setup --check` reports it.
 

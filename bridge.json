@@ -17,7 +17,7 @@
   "catalogLimits": true,
   "contextNotice": false,
   "core": {
-    "version": "0.3.202",
-    "sha256": "dba51b66cbc9a59963d5f314030b8088077dba71b97765c0bdb480f8a361c8d6"
+    "version": "0.3.203",
+    "sha256": "0a127c571fbb07a64e6c9a9eab8294f8dc78964aa77c1c5df55f2cedb30694a6"
   }
 }

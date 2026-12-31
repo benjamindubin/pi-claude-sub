@@ -50,8 +50,9 @@
 // The SDK is given `pathToClaudeCodeExecutable` and nothing else may stand in for it: the
 // worker refuses to start without an absolute, executable, regular file outside the SDK's
 // own packages, so the SDK's bundled native binary can never be a fallback. The worker also
-// refuses options that would widen the connector's isolation: built-in tools, persisted
-// sessions, setting sources, a permission mode other than dontAsk, a loose MCP config.
+// refuses options that would widen the connector's isolation: built-in tools, untracked or
+// delegated persisted sessions, setting sources, a permission mode other than dontAsk, a loose
+// MCP config.
 //
 // Lifecycle. The native runs in its own process group, which the worker ends (SIGTERM, then
 // SIGKILL) on close, on input EOF, on SIGTERM, SIGINT and SIGHUP, and on every failure, so
@@ -96,11 +97,15 @@ const ALLOWED_OPTIONS = new Set([
   "strictMcpConfig",
   "permissionMode",
   "persistSession",
+  "sessionId",
+  "resume",
+  "resumeSessionAt",
   "settingSources",
   "cwd",
   "includePartialMessages",
   "extraArgs",
 ]);
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // The flags the connector adds beyond the SDK's own, both off switches.
 const ALLOWED_EXTRA_ARGS = new Set(["no-chrome", "disable-slash-commands"]);
 const AUTH_PATTERN =
@@ -221,9 +226,10 @@ export function sdkVersion() {
 /**
  * The refusal reason for a start line's options, or null.
  * @param {unknown} value
+ * @param {NodeJS.ProcessEnv} [env]
  * @returns {string | null}
  */
-export function refusal(value) {
+export function refusal(value, env = process.env) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return "the start line has no options";
   }
@@ -248,7 +254,27 @@ export function refusal(value) {
   }
   if (!Array.isArray(options.tools) || options.tools.length !== 0) return "built-in tools must stay off";
   if (options.permissionMode !== "dontAsk") return "permissionMode must be dontAsk";
-  if (options.persistSession !== false) return "persistSession must be false";
+  if (typeof options.persistSession !== "boolean") return "persistSession must be true or false";
+  const hasSessionId = options.sessionId !== undefined;
+  const hasResume = options.resume !== undefined;
+  const hasResumeAt = options.resumeSessionAt !== undefined;
+  if (options.persistSession) {
+    if (env.PI_DELEGATED_RUN === "1") return "persistSession must be false in a delegated run";
+    if (!hasSessionId && !hasResume) return "persistSession true requires sessionId or resume";
+    if (hasSessionId && hasResume) return "sessionId and resume cannot both be set";
+    if (hasSessionId && (typeof options.sessionId !== "string" || !UUID_PATTERN.test(options.sessionId))) {
+      return "sessionId must be a UUID";
+    }
+    if (hasResume && (typeof options.resume !== "string" || !UUID_PATTERN.test(options.resume))) {
+      return "resume must be a UUID";
+    }
+    if (hasResumeAt && !hasResume) return "resumeSessionAt requires resume";
+    if (hasResumeAt && (typeof options.resumeSessionAt !== "string" || !UUID_PATTERN.test(options.resumeSessionAt))) {
+      return "resumeSessionAt must be a UUID";
+    }
+  } else if (hasSessionId || hasResume || hasResumeAt) {
+    return "sessionId, resume and resumeSessionAt require persistSession true";
+  }
   if (!Array.isArray(options.settingSources) || options.settingSources.length !== 0) {
     return "settingSources must stay empty";
   }

@@ -59,6 +59,32 @@ test("start options that would widen the native's isolation are refused", () => 
   assert.match(String(refusal({ ...base, surprise: 1 })), /not one this worker takes/);
 });
 
+test("persistSession true is allowed only for explicit UUID sessions and never in a delegated run", () => {
+  const sessionId = "11111111-2222-4333-8444-555555555555";
+  const resumeAt = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const base = {
+    pathToClaudeCodeExecutable: process.execPath,
+    tools: [],
+    permissionMode: "dontAsk",
+    persistSession: true,
+    settingSources: [],
+    strictMcpConfig: true,
+    cwd: "/",
+  };
+  assert.equal(refusal({ ...base, sessionId }, {}), null);
+  assert.equal(refusal({ ...base, resume: sessionId }, {}), null);
+  assert.equal(refusal({ ...base, resume: sessionId, resumeSessionAt: resumeAt }, {}), null);
+  assert.match(String(refusal(base, {})), /persistSession/);
+  assert.match(String(refusal({ ...base, sessionId, resume: sessionId }, {})), /sessionId.*resume|resume.*sessionId/);
+  assert.match(String(refusal({ ...base, sessionId, resumeSessionAt: resumeAt }, {})), /resumeSessionAt/);
+  assert.match(String(refusal({ ...base, sessionId: "not-a-uuid" }, {})), /sessionId/);
+  assert.match(String(refusal({ ...base, resume: "not-a-uuid" }, {})), /resume/);
+  assert.match(String(refusal({ ...base, resume: sessionId, resumeSessionAt: "bad" }, {})), /resumeSessionAt/);
+  assert.match(String(refusal({ ...base, persistSession: false, sessionId }, {})), /persistSession/);
+  assert.match(String(refusal({ ...base, persistSession: false, resume: sessionId }, {})), /persistSession/);
+  assert.match(String(refusal({ ...base, sessionId }, { PI_DELEGATED_RUN: "1" })), /delegated/);
+});
+
 test("the init's model list keeps each row's value, resolved id and effort levels", () => {
   const rows = modelRows(
     /** @type {any} */ ([

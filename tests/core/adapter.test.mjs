@@ -203,6 +203,20 @@ test("a request of a Pi session this instance saw start is bound to its conversa
   assert.match(String(request?.headers["x-pi-generation"]), /^\d+$/);
   assert.equal(request?.headers["x-pi-extension"], "1");
   assert.match(String(request?.headers["x-pi-process"]), /^\d+:\d+$/);
+  assert.equal(request?.headers["x-pi-delegated"], undefined);
+});
+
+test("a delegated run marks every request with x-pi-delegated: 1", async () => {
+  const previous = process.env.PI_DELEGATED_RUN;
+  process.env.PI_DELEGATED_RUN = "1";
+  try {
+    await drain(provider.streamSimple(model, context("delegated"), { sessionId: "conversation-1" }));
+    const request = lastMessage();
+    assert.equal(request?.headers["x-pi-delegated"], "1");
+  } finally {
+    if (previous === undefined) delete process.env.PI_DELEGATED_RUN;
+    else process.env.PI_DELEGATED_RUN = previous;
+  }
 });
 
 test("a request with a session id this instance never saw start is a one-shot request", async () => {
