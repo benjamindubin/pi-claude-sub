@@ -107,7 +107,7 @@ export function endpointEnvironment(
     [`${ENV}_STATE_DIR`]: stateFolder(environment),
     // The endpoint starts in the folder that Pi is opened in, and hands this on to every program it starts, also to
     // setup after an update. An empty PATH would name that folder again.
-    PATH: absoluteFolders(environment.PATH).join(delimiter) || "/usr/bin:/bin",
+    PATH: absolutePath(environment.PATH),
   };
   for (const name of ["CATALOG_DIR", ...(CONFIG.endpointPathSettings ?? [])]) {
     const key = `${ENV}_${name}`;
@@ -212,9 +212,15 @@ function absoluteFolders(path = ""): string[] {
   return path.split(delimiter).filter(isAbsolute);
 }
 
-/** The program an absolute entry of PATH holds. */
-export function programOnPath(name: string): string | undefined {
-  return absoluteFolders(process.env.PATH)
+/** The PATH to hand to a program: only the absolute entries of `path`, or the system's folders when it has none, since
+ * an empty PATH would name the opened folder again. */
+function absolutePath(path?: string): string {
+  return absoluteFolders(path).join(delimiter) || "/usr/bin:/bin";
+}
+
+/** The program an absolute entry of `path` holds. */
+export function programOnPath(name: string, path = process.env.PATH): string | undefined {
+  return absoluteFolders(path)
     .map((folder) => join(folder, name))
     .find((file) => {
       try {
@@ -336,7 +342,7 @@ function keychainQuestion(
   const ask = ["show-keychain-info", file];
   const named = environment[`${ENV}_SECURITY`];
   if (!named) return [systemPython, ["-I", "-B", join(ROOT, "endpoint", "core", "keychain_question.py"), ...ask]];
-  const program = named.includes("/") ? named : programOnPath(named);
+  const program = named.includes("/") ? named : programOnPath(named, environment.PATH);
   return program ? [program, ask] : undefined;
 }
 
@@ -349,7 +355,7 @@ export function keychainState(environment: Record<string, string | undefined> = 
   const [program, args] = question;
   const out = spawnSync(program, args, {
     encoding: "utf8",
-    env: environment,
+    env: { ...environment, PATH: absolutePath(environment.PATH) },
     timeout: 5_000,
   });
   return keychainAnswer(
@@ -369,7 +375,8 @@ async function desktopSignInNeeded(): Promise<boolean> {
   const [program, args] = question;
   return await new Promise((resolve) => {
     try {
-      execFile(program, args, { timeout: 5_000 }, (error, out, err) => {
+      const env = { ...process.env, PATH: absolutePath(process.env.PATH) };
+      execFile(program, args, { env, timeout: 5_000 }, (error, out, err) => {
         resolve(keychainAnswer(!error, out, err, error?.message ?? "").state === "locked");
       });
     } catch {

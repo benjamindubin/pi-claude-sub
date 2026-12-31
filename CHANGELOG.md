@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- When Pi or `script/setup` starts a program to ask about the login Keychain, it passes on only the absolute entries of `PATH`. Before, a relative or empty entry let that program pick up another one from the folder Pi was opened in.
+- When `PI_CLAUDE_SUB_SECURITY` names a program without a folder, the bridge looks for it on the `PATH` of the environment it checks. Before, it always used Pi's own `PATH`.
 - Model requests now remove their abort listeners from Pi's run signal as soon as the request ends (normal completion, error, abort, or a reader leaving the stream early) and let the request's conversation copy be freed. Before, each turn left listeners on the signal that retained a full copy of the conversation, so long multi-step runs grew V8 heap until Node ran out of memory. An abort while a tool is running between turns still cancels the held conversation on the bridge when the agent settles as aborted.
 - New setting `resumeSessions`, off (`false`) by default. With `true`, every bound conversation outside a delegated run (`pi -p` included) lets Claude Code save session transcripts and resumes them in a new worker or after an endpoint restart when the conversation, account, Claude Code version, model, controls, system prompt, tools, and history prefix all match. Delegated runs never save or resume sessions. See [Resuming saved sessions](docs/reference.md#resuming-saved-sessions).
 - Claude gets tool results of up to 60,000 characters whole. Before, Claude Code moved a result over 50,000 characters to a file and showed Claude the first 2 KB, also when Pi had just shortened it to 51,200 bytes. Larger results still go to a file. See [Tool results](docs/reference.md#tool-results).

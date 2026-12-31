@@ -420,30 +420,76 @@ test("an abort between endpoint readiness and the model request still cancels th
 const inspector = new Session();
 inspector.connect();
 
-/** Force V8 garbage collection cycles until `ref` clears or `signal` aborts.
+/** Build one context payload of the tracked shape.
+ * @param {string} text
+ */
+function makeTrackedPayload(text) {
+  return {
+    systemPrompt: "",
+    messages: [{ role: "user", content: `${text}-${"x".repeat(4096)}`, timestamp: Date.now() }],
+  };
+}
+
+/** Build a control payload held by an abort listener on a live AbortSignal until `release()` detaches it.
+ * Kept in its own function so its closure shares no lexical scope with the tracked request's payload.
+ * @param {string} text
+ */
+function makeTrackedControl(text) {
+  /** @type {ReturnType<typeof makeTrackedPayload> | undefined} */
+  let control = makeTrackedPayload(`${text}-CONTROL`);
+  JSON.stringify(control);
+  const controlAc = new AbortController();
+  /** @type {(() => void) | undefined} */
+  let onControlAbort = () => {
+    void control?.messages.length;
+  };
+  controlAc.signal.addEventListener("abort", onControlAbort, { once: true });
+  const controlRef = new WeakRef(control);
+  return {
+    controlRef,
+    release() {
+      if (onControlAbort) {
+        controlAc.signal.removeEventListener("abort", onControlAbort);
+        onControlAbort = undefined;
+      }
+      control = undefined;
+      return controlAc;
+    },
+  };
+}
+
+/** Promote `control` across a full GC while still retained, release it, collect until it is gone, then check `ref` once.
  * @param {WeakRef<object>} ref
+ * @param {ReturnType<typeof makeTrackedControl>} control
  * @param {AbortSignal} [signal]
  */
-async function collectContext(ref, signal) {
-  while (ref.deref() !== undefined) {
+async function collectContext(ref, control, signal) {
+  // Run one full GC while the control object is still held by its abort listener so it is promoted to old space
+  // and cannot be collected earlier than the real context for being younger.
+  await new Promise((r) => setImmediate(r));
+  await inspector.post("HeapProfiler.collectGarbage");
+  const keepSignalAlive = control.release();
+  while (control.controlRef.deref() !== undefined) {
     if (signal?.aborted) return false;
     await new Promise((r) => setImmediate(r));
     await inspector.post("HeapProfiler.collectGarbage");
   }
-  return true;
+  // Keep control's AbortController alive past collection so only listener detachment freed control.
+  void keepSignalAlive.signal.aborted;
+  return ref.deref() === undefined;
 }
 
-/** Start one streamSimple request whose context object is held only via WeakRef in the caller.
+/** Start one streamSimple request whose context object is held only via WeakRef in the caller, paired with an
+ * equally lived control object.
  * @param {string} text
  * @param {Record<string, unknown>} options
  */
 function startTracked(text, options) {
-  const payload = {
-    systemPrompt: "",
-    messages: [{ role: "user", content: `${text}-${"x".repeat(4096)}`, timestamp: Date.now() }],
-  };
+  const control = makeTrackedControl(text);
+  const payload = makeTrackedPayload(text);
   return {
     ref: new WeakRef(payload),
+    control,
     stream: provider.streamSimple(model, payload, options),
   };
 }
@@ -454,28 +500,34 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
 
   // 1. Normal completion
   {
-    const { ref, stream } = startTracked("CLEANUP-NORMAL", { sessionId: "conversation-1", signal: shared.signal });
+    const { ref, control, stream } = startTracked("CLEANUP-NORMAL", {
+      sessionId: "conversation-1",
+      signal: shared.signal,
+    });
     const events = await drain(stream);
     assert.ok(events.some((e) => e.type === "done"));
     assert.equal(getEventListeners(shared.signal, "abort").length, baseListeners, "normal completion leaked listeners");
-    assert.equal(await collectContext(ref, t.signal), true, "normal completion retained context");
+    assert.equal(await collectContext(ref, control, t.signal), true, "normal completion retained context");
   }
 
   // 2. Error completions (SSE error and HTTP 503)
   for (const kind of ["SSEERROR", "HTTP503"]) {
-    const { ref, stream } = startTracked(`CLEANUP-${kind}`, { sessionId: "conversation-1", signal: shared.signal });
+    const { ref, control, stream } = startTracked(`CLEANUP-${kind}`, {
+      sessionId: "conversation-1",
+      signal: shared.signal,
+    });
     const events = await drain(stream);
     assert.ok(events.some((e) => e.type === "error"));
     assert.equal(getEventListeners(shared.signal, "abort").length, baseListeners, `${kind} leaked listeners`);
-    assert.equal(await collectContext(ref, t.signal), true, `${kind} retained context`);
+    assert.equal(await collectContext(ref, control, t.signal), true, `${kind} retained context`);
   }
 
-  // 3. Abort during a held request (also confirms one cancel reaches the bridge, even after agent_settled)
+  // 3. Abort during a held request (confirms cleanup before agent_settled, and no second cancel after it)
   {
     const controller = new AbortController();
     const before = getEventListeners(controller.signal, "abort").length;
     const beforeCancels = cancelRequests().length;
-    const { ref, stream } = startTracked("HOLD-CLEANUP-ABORT", {
+    const { ref, control, stream } = startTracked("HOLD-CLEANUP-ABORT", {
       sessionId: "conversation-1",
       signal: controller.signal,
     });
@@ -494,6 +546,8 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
     await waitUntil(() => cancelRequests().length > beforeCancels, t.signal);
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(cancelRequests().length, beforeCancels + 1, "abort during a request must send one cancel");
+    assert.equal(getEventListeners(controller.signal, "abort").length, before, "aborted request leaked listeners");
+    assert.equal(await collectContext(ref, control, t.signal), true, "aborted request retained context");
     handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(
@@ -501,13 +555,14 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
       beforeCancels + 1,
       "aborted settlement after an in-flight abort must not send a second cancel",
     );
-    assert.equal(getEventListeners(controller.signal, "abort").length, before, "aborted request leaked listeners");
-    assert.equal(await collectContext(ref, t.signal), true, "aborted request retained context");
   }
 
   // 4. Reader leaves a held stream early (breaks out after the first event)
   {
-    const { ref, stream } = startTracked("HOLD-CLEANUP-EARLY", { sessionId: "conversation-1", signal: shared.signal });
+    const { ref, control, stream } = startTracked("HOLD-CLEANUP-EARLY", {
+      sessionId: "conversation-1",
+      signal: shared.signal,
+    });
     let sawEvent = false;
     for await (const _event of stream) {
       sawEvent = true;
@@ -515,7 +570,7 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
     }
     assert.equal(sawEvent, true, "expected at least one event before leaving early");
     assert.equal(getEventListeners(shared.signal, "abort").length, baseListeners, "early exit leaked listeners");
-    assert.equal(await collectContext(ref, t.signal), true, "early exit retained context");
+    assert.equal(await collectContext(ref, control, t.signal), true, "early exit retained context");
   }
   await provider.refreshModels({ signal: shared.signal });
   assert.equal(getEventListeners(shared.signal, "abort").length, baseListeners, "refreshModels leaked listeners");
