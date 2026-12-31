@@ -438,14 +438,57 @@ function savedModels(): Json[] {
   }
 }
 
-/** `promise`'s value, or null as soon as `signal` aborts. */
+/** `promise`'s value, or null as soon as `signal` aborts. Removes its abort listener when settled. */
 function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> {
   if (!signal) return promise;
   if (signal.aborted) return Promise.resolve(null);
-  return Promise.race([
-    promise,
-    new Promise<null>((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true })),
-  ]);
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<null>((resolve) => {
+    onAbort = () => resolve(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  return Promise.race([promise, aborted]).finally(() => {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  });
+}
+
+/** Forward aborts from `outer` to a per-request controller and callback; returns an idempotent detach function. */
+function forwardAbort(outer: AbortSignal | undefined, controller: AbortController, onAbort: () => void): () => void {
+  if (!outer) return () => {};
+  if (outer.aborted) {
+    controller.abort(outer.reason);
+    return () => {};
+  }
+  let listener: (() => void) | undefined = () => {
+    listener = undefined;
+    onAbort();
+    controller.abort(outer.reason);
+  };
+  outer.addEventListener("abort", listener, { once: true });
+  return () => {
+    if (listener) {
+      outer.removeEventListener("abort", listener);
+      listener = undefined;
+    }
+  };
+}
+
+/** Wrap a stream's iterator so leaving the loop early detaches the caller's signal and aborts the inner request. */
+function wrapStreamIterator(stream: AssistantMessageEventStream, onLeave: () => void): void {
+  const raw = stream[Symbol.asyncIterator].bind(stream);
+  stream[Symbol.asyncIterator] = async function* () {
+    const iter = raw();
+    try {
+      while (true) {
+        const step = await iter.next();
+        if (step.done) return;
+        yield step.value;
+      }
+    } finally {
+      onLeave();
+      await iter.return?.();
+    }
+  };
 }
 
 /** Run an endpoint command and return its standard output. */
@@ -919,6 +962,7 @@ export default function (pi: ExtensionAPI): void {
   const sessions = new Set<string>(); // Pi session ids this instance has seen start
   let generation = Date.now();
   let binding: { conversation: string; generation: number; instance: string } | null = null;
+  let abortedGeneration: number | null = null;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
   let usageTimer: ReturnType<typeof setInterval> | null = null;
   let snapshotGeneration = 0;
@@ -979,6 +1023,36 @@ export default function (pi: ExtensionAPI): void {
 
   function streamSimple(model: any, context: any, options: any): AssistantMessageEventStream {
     const stream = createAssistantMessageEventStream();
+    const outerSignal: AbortSignal | undefined = options?.signal;
+    const requestController = new AbortController();
+    const state: {
+      sent: { conversation: string; generation: number; instance: string } | null;
+      ended: boolean;
+    } = { sent: null, ended: false };
+    const sendAbortCancel = () => {
+      const active = state.sent;
+      if (!active) return;
+      state.sent = null;
+      abortedGeneration = active.generation;
+      sessionEnded(active.conversation);
+      const path = instancePath(active.instance, "/v1/conversation/cancel");
+      if (path)
+        void post(path, {
+          conversation: active.conversation,
+          generation: active.generation,
+          reason: "abort",
+        });
+    };
+    const detachOuter = forwardAbort(outerSignal, requestController, sendAbortCancel);
+    wrapStreamIterator(stream, () => {
+      detachOuter();
+      if (!state.ended) {
+        state.sent = null;
+        requestController.abort();
+      }
+    });
+    let requestContext: any = context;
+    context = undefined;
     (async () => {
       let consumed: Json | null = null;
       let retrying = false;
@@ -992,15 +1066,17 @@ export default function (pi: ExtensionAPI): void {
         // Escape ends the wait for the endpoint at once. A signal that fired before the call starts nothing; a start
         // in progress goes on in the background, so the next request finds the endpoint up. Nothing is sent for this
         // request.
-        const endpoint = options?.signal?.aborted
+        const endpoint = requestController.signal.aborted
           ? null
           : await untilAborted(
               ensureEndpoint(() => {}, known && previous ? { ...previous, conversation: sessionId } : undefined),
-              options?.signal,
+              requestController.signal,
             );
-        if (!endpoint || options?.signal?.aborted) {
+        if (!endpoint || requestController.signal.aborted) {
           // As after an aborted request, the conversation's next request does not count on its native session.
           if (bound !== undefined) sessionEnded(bound);
+          state.ended = true;
+          detachOuter();
           stream.push(errorEvent(model, new Error("Request was aborted"), true));
           stream.end();
           return;
@@ -1024,30 +1100,19 @@ export default function (pi: ExtensionAPI): void {
           binding = { conversation, generation, instance };
           headers["x-pi-conversation"] = conversation;
           headers["x-pi-generation"] = String(generation);
-          const sent = binding;
-          options?.signal?.addEventListener(
-            "abort",
-            () => {
-              sessionEnded(sent.conversation);
-              const path = instancePath(sent.instance, "/v1/conversation/cancel");
-              if (path)
-                void post(path, {
-                  conversation: sent.conversation,
-                  generation: sent.generation,
-                  reason: "abort",
-                });
-            },
-            { once: true },
-          );
+          state.sent = binding;
         }
         const onEvent = options?.onProviderStreamEvent;
         const onPayload = options?.onPayload;
         const notice = CONFIG.contextNotice && sessions.has(conversation) ? guidance : undefined;
+        const innerContext = requestContext;
+        requestContext = undefined;
         const inner = anthropicMessagesApi().streamSimple(
           { ...model, api: "anthropic-messages", baseUrl: `${ORIGIN}${prefix}` },
-          context,
+          innerContext,
           {
             ...options,
+            signal: requestController.signal,
             apiKey: "local",
             headers,
             onPayload: async (payload: unknown, m: any) => {
@@ -1082,15 +1147,29 @@ export default function (pi: ExtensionAPI): void {
               { type: `${PACKAGE}-consumed`, timestamp: Date.now(), details: consumed },
             ];
           }
+          if (event.type === "done" || event.type === "error") {
+            state.ended = true;
+            state.sent = null;
+            detachOuter();
+          }
           stream.push(event);
         }
+        state.ended = true;
+        detachOuter();
         stream.end();
       } catch (error) {
         // The endpoint could not be reached or started: whatever session it held is gone with it.
         if (bound !== undefined) sessionEnded(bound);
-        stream.push(errorEvent(model, error, options?.signal?.aborted === true));
+        state.ended = true;
+        state.sent = null;
+        detachOuter();
+        stream.push(errorEvent(model, error, requestController.signal.aborted === true));
         stream.end();
       } finally {
+        state.ended = true;
+        state.sent = null;
+        requestContext = undefined;
+        detachOuter();
         if (retrying) restoreStatus();
       }
     })();
@@ -1432,6 +1511,12 @@ export default function (pi: ExtensionAPI): void {
     // `sections` holds only overrides, so it is empty until a handler sets one. An empty override is ignored; a
     // newline leaves the section empty through Pi's structured prompt.
     options.sections = { ...(options.sections ?? {}), docs: "\n" };
+  });
+  pi.on("agent_settled", (event: any) => {
+    if (event?.aborted && binding && binding.generation !== abortedGeneration) {
+      abortedGeneration = binding.generation;
+      cancelLater("abort");
+    }
   });
   pi.on("session_compact", () => cancelLater("compaction"));
   pi.on("session_tree", () => cancelLater("branch change"));

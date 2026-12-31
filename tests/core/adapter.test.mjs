@@ -3,8 +3,10 @@
 // extension uses it instead of starting the real one.
 
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { Session } from "node:inspector/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -379,4 +381,150 @@ test("an error that says the CLI does not offer the model has the model list rea
   assert.equal(refreshes(), before + 1);
 });
 
-test.after(() => server.close());
+/** Wait for `check` to hold while `signal` is not aborted (no private test deadline).
+ * @param {() => boolean} check
+ * @param {AbortSignal} [signal]
+ */
+async function waitUntil(check, signal) {
+  while (!check()) {
+    if (signal?.aborted) assert.fail("test aborted before condition held");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+test("an abort between endpoint readiness and the model request still cancels the conversation on the bridge", async (t) => {
+  const beforeCancels = seen.filter((r) => r.path === "/v1/conversation/cancel").length;
+  const controller = new AbortController();
+  const events = await drain(
+    provider.streamSimple(model, context("BETWEEN-STEPS"), {
+      sessionId: "conversation-1",
+      signal: controller.signal,
+      onPayload: async (/** @type {unknown} */ payload) => {
+        controller.abort();
+        return payload;
+      },
+    }),
+  );
+  assert.ok(events.some((e) => e.type === "error"));
+  await waitUntil(() => seen.filter((r) => r.path === "/v1/conversation/cancel").length > beforeCancels, t.signal);
+  const cancel = [...seen].reverse().find((r) => r.path === "/v1/conversation/cancel");
+  assert.equal(cancel?.body?.conversation, "conversation-1");
+  assert.equal(cancel?.body?.reason, "abort");
+  assert.equal(typeof cancel?.body?.generation, "number");
+});
+
+const inspector = new Session();
+inspector.connect();
+
+/** Force V8 garbage collection cycles until `ref` clears or `signal` aborts.
+ * @param {WeakRef<object>} ref
+ * @param {AbortSignal} [signal]
+ */
+async function collectContext(ref, signal) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await new Promise((r) => setImmediate(r));
+    await inspector.post("HeapProfiler.collectGarbage");
+    if (ref.deref() === undefined) return true;
+    if (signal?.aborted) return false;
+  }
+  return ref.deref() === undefined;
+}
+
+/** Start one streamSimple request whose context object is held only via WeakRef in the caller.
+ * @param {string} text
+ * @param {Record<string, unknown>} options
+ */
+function startTracked(text, options) {
+  const payload = {
+    systemPrompt: "",
+    messages: [{ role: "user", content: `${text}-${"x".repeat(4096)}`, timestamp: Date.now() }],
+  };
+  return {
+    ref: new WeakRef(payload),
+    stream: provider.streamSimple(model, payload, options),
+  };
+}
+
+test("normal, error, aborted, and early-abandoned requests leave no abort listeners and let context be freed", async (t) => {
+  const shared = new AbortController();
+  const baseListeners = getEventListeners(shared.signal, "abort").length;
+
+  // 1. Normal completion
+  {
+    const { ref, stream } = startTracked("CLEANUP-NORMAL", { sessionId: "conversation-1", signal: shared.signal });
+    const events = await drain(stream);
+    assert.ok(events.some((e) => e.type === "done"));
+    assert.equal(getEventListeners(shared.signal, "abort").length, baseListeners, "normal completion leaked listeners");
+    assert.equal(await collectContext(ref, t.signal), true, "normal completion retained context");
+  }
+
+  // 2. Error completions (SSE error and HTTP 503)
+  for (const kind of ["SSEERROR", "HTTP503"]) {
+    const { ref, stream } = startTracked(`CLEANUP-${kind}`, { sessionId: "conversation-1", signal: shared.signal });
+    const events = await drain(stream);
+    assert.ok(events.some((e) => e.type === "error"));
+    assert.equal(getEventListeners(shared.signal, "abort").length, baseListeners, `${kind} leaked listeners`);
+    assert.equal(await collectContext(ref, t.signal), true, `${kind} retained context`);
+  }
+
+  // 3. Abort during a held request (also confirms cancel still reaches the bridge)
+  {
+    const controller = new AbortController();
+    const before = getEventListeners(controller.signal, "abort").length;
+    const beforeCancels = seen.filter((r) => r.path === "/v1/conversation/cancel").length;
+    const { ref, stream } = startTracked("HOLD-CLEANUP-ABORT", {
+      sessionId: "conversation-1",
+      signal: controller.signal,
+    });
+    const finished = drain(stream);
+    await waitUntil(
+      () =>
+        Boolean(
+          lastMessage()?.body?.messages?.some((/** @type {any} */ m) =>
+            JSON.stringify(m).includes("HOLD-CLEANUP-ABORT"),
+          ),
+        ),
+      t.signal,
+    );
+    controller.abort();
+    await finished;
+    await waitUntil(() => seen.filter((r) => r.path === "/v1/conversation/cancel").length > beforeCancels, t.signal);
+    assert.equal(getEventListeners(controller.signal, "abort").length, before, "aborted request leaked listeners");
+    assert.equal(await collectContext(ref, t.signal), true, "aborted request retained context");
+  }
+
+  // 4. Reader leaves a held stream early (breaks out after the first event)
+  {
+    const { ref, stream } = startTracked("HOLD-CLEANUP-EARLY", { sessionId: "conversation-1", signal: shared.signal });
+    let sawEvent = false;
+    for await (const _event of stream) {
+      sawEvent = true;
+      break;
+    }
+    assert.equal(sawEvent, true, "expected at least one event before leaving early");
+    assert.equal(getEventListeners(shared.signal, "abort").length, baseListeners, "early exit leaked listeners");
+    assert.equal(await collectContext(ref, t.signal), true, "early exit retained context");
+  }
+  await provider.refreshModels({ signal: shared.signal });
+  assert.equal(getEventListeners(shared.signal, "abort").length, baseListeners, "refreshModels leaked listeners");
+});
+
+test("an aborted agent settlement after a completed turn cancels the held conversation once", async (t) => {
+  await drain(provider.streamSimple(model, context("HELD-TOOL-TURN"), { sessionId: "conversation-1" }));
+  const generation = Number(lastMessage()?.headers["x-pi-generation"]);
+  const beforeCancels = seen.filter((r) => r.path === "/v1/conversation/cancel").length;
+  assert.equal(typeof handlers.agent_settled, "function", "agent_settled handler must be registered");
+  handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(seen.filter((r) => r.path === "/v1/conversation/cancel").length, beforeCancels);
+  handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
+  await waitUntil(() => seen.filter((r) => r.path === "/v1/conversation/cancel").length > beforeCancels, t.signal);
+  const cancel = [...seen].reverse().find((r) => r.path === "/v1/conversation/cancel");
+  assert.deepEqual(cancel?.body, { conversation: "conversation-1", generation, reason: "abort" });
+});
+
+test.after(() => {
+  inspector.disconnect();
+  server.closeAllConnections?.();
+  server.close();
+});
