@@ -20,8 +20,12 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "endpoint"), str(ROOT / "endpoint" / "core")]
 
+from unittest import mock  # noqa: E402
+
+import claude_connector  # noqa: E402
 import claude_resume  # noqa: E402
 import provider_core  # noqa: E402
+import usage_files  # noqa: E402
 
 from tests.core.support import TOOLS as CORE_TOOLS  # noqa: E402
 from tests.core.support import Response, bound  # noqa: E402
@@ -476,6 +480,104 @@ class ResumeStorageAndLeaseTest(unittest.TestCase):
             self.assertIsNotNone(reacquired)
             assert reacquired is not None
             reacquired.release()
+
+    def test_lease_released_when_check_worker_fails_after_acquire(self) -> None:
+        with scratch_folder("resume-lease-leak-") as root:
+            state_dir = root / "state"
+            agent_dir = root / "agent"
+            agent_dir.mkdir(mode=0o700)
+            (agent_dir / "pi-claude-sub.json").write_text(
+                json.dumps({"docsTrim": True, "resumeSessions": True}) + "\n", encoding="utf-8"
+            )
+            fixture_home = root / "claude-home"
+            fixture_home.mkdir(mode=0o700)
+            (fixture_home / ".claude.json").write_text(
+                json.dumps({"oauthAccount": {"accountUuid": ACCOUNT_UUID_1}}) + "\n", encoding="utf-8"
+            )
+            cwd = claude_resume.resume_cwd(state_dir)
+            account = usage_files.account_id("anthropic", (ACCOUNT_UUID_1,))
+            assert account is not None
+            noted_raw = [_user("First question"), _assistant("First answer")]
+            note = claude_resume.build_resume_note(
+                claude_resume.ResumeRequest(
+                    pi_conversation="conv-leak",
+                    normalized_messages=provider_core.normalized_messages(noted_raw),
+                    model=RESUME_MODEL,
+                    selector=RESUME_MODEL,
+                    effort=None,
+                    thinking={"type": "disabled"},
+                    system_digest=claude_resume.digest_text(SYSTEM_PROMPT),
+                    tools_digest=claude_resume.digest_tools([]),
+                    account=account,
+                    claude_code_version="2.1.319",
+                    cwd=str(cwd),
+                ),
+                claude_session_id=CLAUDE_ID,
+                resume_at=RESUME_AT,
+            )
+            self.assertTrue(claude_resume.write_resume_note(state_dir, note))
+
+            connector = claude_connector.ClaudeConnector()
+            connector.fixture_mode = True
+            provider = provider_core.Provider(
+                state_dir=state_dir,
+                session_root=root / "sessions",
+                idle_timeout=60,
+                connectors=[connector],
+                fixture_mode=True,
+                socket_root=root / "sockets",
+            )
+            body: dict[str, Any] = {
+                "model": RESUME_MODEL,
+                "stream": True,
+                "system": SYSTEM_PROMPT,
+                "tools": [],
+                "messages": [*noted_raw, _user("Follow-up")],
+            }
+            launch: dict[str, Any] = {
+                "exe": root / "claude",
+                "env": {},
+                "auth": "fixture-loopback-api-key",
+                "fixture_home": fixture_home,
+                "version": "2.1.319",
+            }
+            model = {
+                **connector.resolve_model(body),
+                "identity": connector.expected_identity({"selector": RESUME_MODEL}, launch),
+            }
+            session = provider_core.Session(provider, connector, body, model, launch, one_shot=False)
+            session.bind("conv-leak", 1)
+
+            with (
+                mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(agent_dir)}),
+                mock.patch.object(
+                    claude_connector,
+                    "check_worker",
+                    side_effect=provider_core.ProviderError(424, "api_error", "missing worker"),
+                ),
+            ):
+                with self.assertRaises(provider_core.ProviderError):
+                    connector.start(session, body, launch, bridge=None)
+                session.close("error", "missing worker")
+
+            # After the failed start and session close, the same Claude session ID must be leasable again.
+            reacquired = claude_resume.SessionLease.try_acquire(state_dir, CLAUDE_ID)
+            self.assertIsNotNone(reacquired, "lease leaked after check_worker failed in start()")
+            assert reacquired is not None
+            reacquired.release()
+
+            # Closing a session that already owns a lease before its process exists also releases it.
+            session2 = provider_core.Session(provider, connector, body, model, launch, one_shot=False)
+            session2.bind("conv-leak", 2)
+            claimed = connector._claim_lease(session2, state_dir, CLAUDE_ID)
+            self.assertIsNotNone(claimed)
+            self.assertIsNone(claude_resume.SessionLease.try_acquire(state_dir, CLAUDE_ID))
+            self.assertIsNone(session2.proc)
+            session2.close("canceled", "closed before process started")
+            after_close = claude_resume.SessionLease.try_acquire(state_dir, CLAUDE_ID)
+            self.assertIsNotNone(after_close, "lease leaked when session closed before proc existed")
+            assert after_close is not None
+            after_close.release()
 
 
 RESUME_MODEL = "claude-haiku-5-5"
@@ -1120,6 +1222,39 @@ class ClaudeSessionResumeTest(unittest.TestCase):
             assert note2 is not None
             self.assertEqual(note2["claude_session_id"], starts[1]["sessionId"])
             self.assertEqual(note2["message_count"], 4)
+
+    def test_cancel_mid_answer_then_immediate_next_message_resumes(self) -> None:
+        with ResumeHarness(resume_enabled=True) as h:
+            r1 = h.send([core_user("TURN-1")], generation=1)
+            self.assertEqual(r1.status, 200)
+            note1 = claude_resume.read_resume_note(h.state, "conv-1")
+            assert note1 is not None
+
+            def mid_answer() -> None:
+                with contextlib.suppress(http.client.RemoteDisconnected, OSError):
+                    h.send([core_user("TURN-1"), _assistant(r1.text), core_user("HOLD-OPEN")], generation=2)
+
+            t = threading.Thread(target=mid_answer)
+            t.start()
+            deadline = time.monotonic() + 10
+            while not (h.worker_dir / "held-started").exists():
+                self.assertLess(time.monotonic(), deadline, "mid-answer turn did not start")
+                time.sleep(0.02)
+
+            # Cancel mid-answer and send the next message right after cancel returns, in the same endpoint.
+            cancel_started = time.monotonic()
+            status = h.cancel("conv-1", generation=2, reason="abort")
+            cancel_elapsed = time.monotonic() - cancel_started
+            self.assertEqual(status, 200)
+            r3 = h.send([core_user("TURN-1"), _assistant(r1.text), core_user("AFTER-ESC")], generation=3)
+            t.join(timeout=10)
+            self.assertEqual(r3.status, 200)
+            self.assertIsNone(r3.error)
+            self.assertEqual(r3.text, "RESUMED:AFTER-ESC")
+            starts = [row["options"] for row in h.logged() if row.get("type") == "start"]
+            self.assertEqual(starts[-1].get("resume"), note1["claude_session_id"])
+            self.assertEqual(starts[-1].get("resumeSessionAt"), TURN1_UUID)
+            self.assertLess(cancel_elapsed, 4.5)
 
 
 if __name__ == "__main__":

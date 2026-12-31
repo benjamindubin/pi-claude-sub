@@ -1891,6 +1891,30 @@ class ClaudeConnector(Connector):
 
     # -- starting -----------------------------------------------------------------------------
 
+    @staticmethod
+    def _claim_lease(session: Session, state_dir: Path, claude_session_id: str) -> claude_resume.SessionLease | None:
+        """Acquire the lease for `claude_session_id` and immediately transfer ownership to `session`."""
+        lease = claude_resume.SessionLease.try_acquire(state_dir, claude_session_id)
+        if lease is None:
+            return None
+        with session.lock:
+            if session.closed:
+                lease.release()
+                return None
+            previous = session.extra.get("resume_lease")
+            session.extra["resume_lease"] = lease
+        if previous is not None and previous is not lease:
+            previous.release()
+        return lease
+
+    @staticmethod
+    def _release_lease(session: Session) -> None:
+        """Release and clear any resume lease owned by `session` (safe to call more than once)."""
+        with session.lock:
+            lease = session.extra.pop("resume_lease", None)
+        if lease is not None:
+            lease.release()
+
     def start(self, session: Session, body: dict[str, Any], launch: dict[str, Any], bridge: Any) -> None:
         servers = {}
         if bridge is not None:
@@ -1928,161 +1952,155 @@ class ClaudeConnector(Connector):
         resuming = False
         claude_session_id: str | None = None
         resume_at: str | None = None
-        resume_lease: claude_resume.SessionLease | None = None
         resume_reason = "disabled"
         prompt_messages: list[Any] = raw_messages
         cwd = session.dir / "cwd"
 
-        if may_persist and account is not None and isinstance(version, str) and version:
-            try:
-                stable_cwd = claude_resume.resume_cwd(session.provider.state_dir)
-            except OSError as exc:
-                log(f"{session.id}: could not prepare session cwd for persistence: {exc}")
-                stable_cwd = None
-            if stable_cwd is not None:
-                if not session.no_resume and session.pi_conversation is not None:
-                    note = claude_resume.read_resume_note(session.provider.state_dir, session.pi_conversation)
-                    request_info = claude_resume.ResumeRequest(
-                        pi_conversation=session.pi_conversation,
-                        normalized_messages=provider_core.normalized_messages(raw_messages),
-                        model=session.requested,
-                        selector=session.receipt["selector"],
-                        effort=session.effort,
-                        thinking=session.controls["thinking"],
-                        system_digest=system_digest,
-                        tools_digest=tools_digest,
-                        account=account,
-                        claude_code_version=version,
-                        cwd=str(stable_cwd),
-                    )
-                    decision = claude_resume.match_resume_note(note, request_info)
-                    resume_reason = decision.reason
-                    if decision.resume and decision.claude_session_id and decision.resume_at:
-                        tail = claude_resume.tail_after_normalized_prefix(raw_messages, decision.message_count)
-                        if tail:
-                            resume_lease = claude_resume.SessionLease.try_acquire(
-                                session.provider.state_dir, decision.claude_session_id
-                            )
-                            if resume_lease is not None:
-                                resuming = True
-                                persist_session = True
-                                claude_session_id = decision.claude_session_id
-                                resume_at = decision.resume_at
-                                cwd = stable_cwd
-                                if len(tail) == 1:
-                                    prompt_messages = tail
+        try:
+            if may_persist and account is not None and isinstance(version, str) and version:
+                try:
+                    stable_cwd = claude_resume.resume_cwd(session.provider.state_dir)
+                except OSError as exc:
+                    log(f"{session.id}: could not prepare session cwd for persistence: {exc}")
+                    stable_cwd = None
+                if stable_cwd is not None:
+                    if not session.no_resume and session.pi_conversation is not None:
+                        note = claude_resume.read_resume_note(session.provider.state_dir, session.pi_conversation)
+                        request_info = claude_resume.ResumeRequest(
+                            pi_conversation=session.pi_conversation,
+                            normalized_messages=provider_core.normalized_messages(raw_messages),
+                            model=session.requested,
+                            selector=session.receipt["selector"],
+                            effort=session.effort,
+                            thinking=session.controls["thinking"],
+                            system_digest=system_digest,
+                            tools_digest=tools_digest,
+                            account=account,
+                            claude_code_version=version,
+                            cwd=str(stable_cwd),
+                        )
+                        decision = claude_resume.match_resume_note(note, request_info)
+                        resume_reason = decision.reason
+                        if decision.resume and decision.claude_session_id and decision.resume_at:
+                            tail = claude_resume.tail_after_normalized_prefix(raw_messages, decision.message_count)
+                            if tail:
+                                if self._claim_lease(session, session.provider.state_dir, decision.claude_session_id):
+                                    resuming = True
+                                    persist_session = True
+                                    claude_session_id = decision.claude_session_id
+                                    resume_at = decision.resume_at
+                                    cwd = stable_cwd
+                                    if len(tail) == 1:
+                                        prompt_messages = tail
+                                    else:
+                                        merged: list[Any] = []
+                                        for item in tail:
+                                            merged.extend(provider_core.content_blocks(item))
+                                        prompt_messages = [{"role": "user", "content": merged}]
                                 else:
-                                    merged: list[Any] = []
-                                    for item in tail:
-                                        merged.extend(provider_core.content_blocks(item))
-                                    prompt_messages = [{"role": "user", "content": merged}]
-                            else:
-                                resume_reason = "session-in-use"
-                else:
-                    resume_reason = "fallback"
-                if not resuming:
-                    candidate_id = str(uuid.uuid4())
-                    resume_lease = claude_resume.SessionLease.try_acquire(session.provider.state_dir, candidate_id)
-                    if resume_lease is not None:
-                        persist_session = True
-                        claude_session_id = candidate_id
-                        cwd = stable_cwd
-        if not persist_session:
-            cwd.mkdir(mode=0o700)
+                                    resume_reason = "session-in-use"
+                    else:
+                        resume_reason = "fallback"
+                    if not resuming:
+                        candidate_id = str(uuid.uuid4())
+                        if self._claim_lease(session, session.provider.state_dir, candidate_id):
+                            persist_session = True
+                            claude_session_id = candidate_id
+                            cwd = stable_cwd
+            if not persist_session:
+                cwd.mkdir(mode=0o700)
 
-        options: dict[str, Any] = {
-            # The installed Claude Code. The worker refuses to start without it, so the SDK's
-            # bundled binary cannot stand in.
-            "pathToClaudeCodeExecutable": str(launch["exe"]),
-            "model": session.receipt["selector"],
-            "thinking": thinking,
-            "tools": [],
-            "strictMcpConfig": True,
-            "mcpServers": servers,
-            "permissionMode": "dontAsk",
-            "persistSession": persist_session,
-            "settingSources": [],
-            "cwd": str(cwd),
-            # The raw API events carry each request's own usage (message_start, message_delta).
-            "includePartialMessages": True,
-            "extraArgs": {"no-chrome": None, "disable-slash-commands": None},
-        }
-        if resuming and claude_session_id is not None:
-            options["resume"] = claude_session_id
-            if resume_at is not None:
-                options["resumeSessionAt"] = resume_at
-        elif persist_session and claude_session_id is not None:
-            options["sessionId"] = claude_session_id
-        if session.effort:
-            options["effort"] = session.effort
-        if system:
-            options["systemPrompt"] = system
-        if tools:
-            options["allowedTools"] = [MCP_PREFIX + t for t in tools]
-        tool_wait = provider_core.PI_BACKSTOP_SECONDS if session.pi_conversation else session.provider.idle_timeout
-        env = native_env(launch, self.fixture_mode, tool_wait=tool_wait)
-        session.extra["secrets"] = secret_values(launch["env"])
-        # The receipt writer removes these values from every receipt.
-        provider_core.register_secrets(session.extra["secrets"])
-        node = check_worker()
-        with session.lock:
-            if session.closed:
-                if resume_lease is not None:
-                    resume_lease.release()
-                raise ProviderError(409, "invalid_request_error", "Pi canceled this request while it was starting")
-            # `persistSession:false` does not cover tool output spills on a forced exit. Reserve the
-            # native's exact per-run project so the endpoint can remove it, without changing sign-in.
-            # Persisted sessions keep their project directory so Claude Code's saved transcript stays intact.
-            project = ClaudeProject.reserve(Path(env["HOME"]), cwd) if (tools and not persist_session) else None
-            if project is not None:
-                env[PROJECT_FD_ENV] = str(project.fd)
-            session.receipt["isolation"]["session_persistence"] = persist_session
-            session.receipt["resume"] = {
-                "attempted": resuming,
-                "reason": resume_reason,
-                "claude_session_id": claude_session_id if persist_session else None,
-                "resume_at": resume_at,
+            options: dict[str, Any] = {
+                # The installed Claude Code. The worker refuses to start without it, so the SDK's
+                # bundled binary cannot stand in.
+                "pathToClaudeCodeExecutable": str(launch["exe"]),
+                "model": session.receipt["selector"],
+                "thinking": thinking,
+                "tools": [],
+                "strictMcpConfig": True,
+                "mcpServers": servers,
+                "permissionMode": "dontAsk",
+                "persistSession": persist_session,
+                "settingSources": [],
+                "cwd": str(cwd),
+                # The raw API events carry each request's own usage (message_start, message_delta).
+                "includePartialMessages": True,
+                "extraArgs": {"no-chrome": None, "disable-slash-commands": None},
             }
-            session.resuming = resuming
-            session.extra["persist_session"] = persist_session
-            session.extra["resuming"] = resuming
-            session.extra["resume_output_seen"] = False
-            session.extra["resume_no_fallback"] = False
-            session.extra["resume_fallback_sent"] = False
-            session.extra["last_assistant_uuid"] = None
-            session.extra["claude_session_id"] = claude_session_id
-            session.extra["claude_session_id_seen"] = None
-            session.extra["resume_lease"] = resume_lease
-            session.extra["resume_account"] = account
-            session.extra["resume_version"] = version
-            session.extra["resume_cwd"] = str(cwd)
-            session.extra["resume_system_digest"] = system_digest
-            session.extra["resume_tools_digest"] = tools_digest
-            try:
-                with (session.dir / "worker.stderr").open("wb") as stderr:
-                    # A fixed absolute Node with the package's own worker, and no shell.
-                    session.proc = subprocess.Popen(  # noqa: S603  # nosec B603
-                        [str(node), str(WORKER)],
-                        cwd=str(cwd),
-                        env=env,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE,
-                        stderr=stderr,
-                        pass_fds=(project.fd,) if project is not None else (),
-                        start_new_session=True,
-                    )
-            except BaseException:
+            if resuming and claude_session_id is not None:
+                options["resume"] = claude_session_id
+                if resume_at is not None:
+                    options["resumeSessionAt"] = resume_at
+            elif persist_session and claude_session_id is not None:
+                options["sessionId"] = claude_session_id
+            if session.effort:
+                options["effort"] = session.effort
+            if system:
+                options["systemPrompt"] = system
+            if tools:
+                options["allowedTools"] = [MCP_PREFIX + t for t in tools]
+            tool_wait = provider_core.PI_BACKSTOP_SECONDS if session.pi_conversation else session.provider.idle_timeout
+            env = native_env(launch, self.fixture_mode, tool_wait=tool_wait)
+            session.extra["secrets"] = secret_values(launch["env"])
+            # The receipt writer removes these values from every receipt.
+            provider_core.register_secrets(session.extra["secrets"])
+            node = check_worker()
+            with session.lock:
+                if session.closed:
+                    raise ProviderError(409, "invalid_request_error", "Pi canceled this request while it was starting")
+                # `persistSession:false` does not cover tool output spills on a forced exit. Reserve the
+                # native's exact per-run project so the endpoint can remove it, without changing sign-in.
+                # Persisted sessions keep their project directory so Claude Code's saved transcript stays intact.
+                project = ClaudeProject.reserve(Path(env["HOME"]), cwd) if (tools and not persist_session) else None
                 if project is not None:
-                    project.release()
-                lease = session.extra.pop("resume_lease", None)
-                if lease is not None:
-                    lease.release()
-                raise
-            session.extra["claude_project"] = project
-            session.receipt["worker_pid"] = session.proc.pid
-            session.receipt["node_executable"] = str(node)
-            session.native_reader = threading.Thread(target=self.read_stream, args=(session,), daemon=True)
-            session.native_reader.start()
+                    env[PROJECT_FD_ENV] = str(project.fd)
+                session.receipt["isolation"]["session_persistence"] = persist_session
+                session.receipt["resume"] = {
+                    "attempted": resuming,
+                    "reason": resume_reason,
+                    "claude_session_id": claude_session_id if persist_session else None,
+                    "resume_at": resume_at,
+                }
+                session.resuming = resuming
+                session.extra["persist_session"] = persist_session
+                session.extra["resuming"] = resuming
+                session.extra["resume_output_seen"] = False
+                session.extra["resume_no_fallback"] = False
+                session.extra["resume_fallback_sent"] = False
+                session.extra["last_assistant_uuid"] = None
+                session.extra["claude_session_id"] = claude_session_id
+                session.extra["claude_session_id_seen"] = None
+                session.extra["resume_account"] = account
+                session.extra["resume_version"] = version
+                session.extra["resume_cwd"] = str(cwd)
+                session.extra["resume_system_digest"] = system_digest
+                session.extra["resume_tools_digest"] = tools_digest
+                try:
+                    with (session.dir / "worker.stderr").open("wb") as stderr:
+                        # A fixed absolute Node with the package's own worker, and no shell.
+                        session.proc = subprocess.Popen(  # noqa: S603  # nosec B603
+                            [str(node), str(WORKER)],
+                            cwd=str(cwd),
+                            env=env,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=stderr,
+                            pass_fds=(project.fd,) if project is not None else (),
+                            start_new_session=True,
+                        )
+                except BaseException:
+                    if project is not None:
+                        project.release()
+                    raise
+                session.extra["claude_project"] = project
+                session.receipt["worker_pid"] = session.proc.pid
+                session.receipt["node_executable"] = str(node)
+                session.native_reader = threading.Thread(target=self.read_stream, args=(session,), daemon=True)
+                session.native_reader.start()
+        except BaseException:
+            if session.proc is None:
+                self._release_lease(session)
+            raise
         try:
             self.write(session, {"type": "start", "options": options})
             self.send_turn(session, session.prompt(prompt_messages))
@@ -2261,9 +2279,10 @@ class ClaudeConnector(Connector):
             if project is not None:
                 project.release()
         finally:
-            lease = session.extra.pop("resume_lease", None)
-            if lease is not None:
-                lease.release()
+            self._release_lease(session)
+
+    def close_session(self, session: Session, outcome: str) -> None:
+        self._release_lease(session)
 
     def fail(
         self, session: Session, message: str, outcome: str, detail: str, fields: dict[str, Any] | None = None

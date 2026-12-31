@@ -1408,6 +1408,9 @@ class Connector:
         except subprocess.TimeoutExpired:
             kill_group(proc)
 
+    def close_session(self, session: Session, outcome: str) -> None:
+        """Release connector resources owned by `session`, even when no native process ever started."""
+
 
 # The end of the CLI's own standard error goes in each receipt, so a failed start (a tool server that connected
 # late, a refused flag) can be diagnosed afterwards. It may hold secrets, account e-mail addresses and file paths, so
@@ -4241,6 +4244,7 @@ class Session:
         )
         steps: tuple[tuple[str, Callable[[], None]], ...] = (
             *first,
+            ("release connector resources", lambda: self.connector.close_session(self, outcome)),
             ("close the bridge connection", self._close_bridge),
             ("write the receipt", lambda: self._write_final_receipt(outcome, error)),
             ("remove the session folder", self._remove_folder),
