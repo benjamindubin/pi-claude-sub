@@ -290,6 +290,9 @@
         "tests.unit.test_claude_connector.UsageLimitTest",
         "tests.unit.test_claude_connector.UsageRowsTest",
         "tests.unit.test_claude_connector.VersionTest",
+        "tests.unit.test_claude_resume.ClaudeSessionResumeTest",
+        "tests.unit.test_claude_resume.ResumeMatchTableTest",
+        "tests.unit.test_claude_resume.ResumeStorageAndLeaseTest",
         "tests.unit.test_installed_sign_in_skip.InstalledSignInSkipTest",
         "tests.unit.test_installed_sign_in_skip.NoKeychainSystemTest",
         "tests.unit.test_npm_install.NpmInstallTest",
@@ -305,7 +308,7 @@
         "-B"
       ],
       "sandbox": true,
-      "expect": 202
+      "expect": 221
     },
     {
       "name": "unit-py-host",

@@ -1016,6 +1016,7 @@ export default function (pi: ExtensionAPI): void {
           ...MARKER,
           "x-pi-process": PROCESS,
         };
+        if (process.env[DELEGATED_VARIABLE] === "1") headers["x-pi-delegated"] = "1";
         if (CONFIG.contextNotice) headers["x-pi-context-notice"] = "1";
         const conversation = options?.sessionId;
         if (typeof conversation === "string" && sessions.has(conversation)) {

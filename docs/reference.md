@@ -204,9 +204,21 @@ When no endpoint answers and `holders.json` still lists windows, as after a star
 
 The bridge ends a conversation's Claude Code process when you switch to a model outside this bridge, compact, close the session, or quit Pi. A switch counts when the model you leave is one of this bridge's or a router's model that sent the conversation to this bridge. When you switch between this bridge's models, the next request replaces the process. When Pi ends without saying so, for example after Ctrl-C in a headless run, the endpoint ends the process within about a minute.
 
-The endpoint reserves a private directory under `~/.claude/projects/` for each bridge session that offers tools. Claude Code writes [tool results that are too long](#tool-results) there even though session persistence is off. After Claude Code stops, the endpoint removes the directory it created, even if the worker and Claude Code were killed.
+The endpoint reserves a private directory under `~/.claude/projects/` for each non-persisted bridge session that offers tools. Claude Code writes [tool results that are too long](#tool-results) there even when session persistence is off. After Claude Code stops, the endpoint removes the directory it created, even if the worker and Claude Code were killed.
 
 If Claude Code still holds the directory open when the session closes, cleanup waits for it in the background. At startup, an endpoint removes abandoned directories that carry the bridge's marker. It skips directories still held open by a running endpoint, worker, or Claude Code process. A later startup can remove a skipped directory after those processes stop. The endpoint does not remove unmarked project directories or change Claude Code's settings or sign-in.
+
+### Resuming saved sessions
+
+When `resumeSessions` is `true` in `pi-claude-sub.json`, interactive bound conversations run Claude Code with `persistSession: true`, an explicit UUID `sessionId`, and the shared private working folder `session-cwd/` in the state folder. Claude Code writes its transcript under `~/.claude/projects/` and the endpoint leaves that directory intact. Delegated runs (`PI_DELEGATED_RUN=1` or `x-pi-delegated: 1`) and one-shot requests never persist or resume sessions.
+
+After each turn finishes cleanly (`end_turn`), the bridge writes an atomic `0600` note in `resumes/` under the state folder. The note holds only digests and identifiers: the Pi conversation id, Claude session id, last finished assistant message UUID (`resume_at`), normalized message count, SHA-256 digest of that prefix, model, selector, effort, thinking setting, system prompt digest, tool list digest, opaque Claude account id, Claude Code version, and working folder. No conversation text, system prompt, or tool schema is stored. Held tool calls and interrupted answers never update the note.
+
+When a new Claude Code process starts for a bound conversation, it passes `resume` and `resumeSessionAt` with only the new user messages if every field in the note matches and Pi's history extends the noted prefix with user messages carrying no tool results. Any mismatch starts a fresh session without an error, including compaction, `/tree` branch changes, edited history, or a changed model, effort, thinking setting, system prompt, tool list, account, or Claude Code version. When the fresh turn finishes, it replaces the note with the new session.
+
+Each Claude session id takes a non-blocking exclusive `flock` on `resumes/claude-<id>.lock` (`0600`) for the session's life. If two Pi windows open the same conversation at once, the second window cannot take that lock and starts its own fresh Claude session. If a process is killed and leaves the lock file behind, the operating system releases the `flock`, so the next process acquires it and resumes cleanly.
+
+If a resumed Claude Code process fails or exits before sending any output to Pi, such as when `~/.claude/projects/` was deleted, the bridge falls back to a fresh session with Pi's full history in the same response without an error. Billing, authentication, usage-limit, thinking-required, cancellation, and post-output errors never fall back.
 
 A Pi window uses a running endpoint only when the endpoint writes the same state folder, runs from the same package folder, and started from the same `bridge.json`, `package.json`, `package-lock.json`, `messages.json` and `endpoint/` files as are on disk now. A window makes this check when a session starts and before each request.
 
@@ -325,6 +337,7 @@ Neither kind of Pi takes a lock, starts a process, asks an endpoint to exit, hol
 - It offers the saved model list and never asks Claude Code for a new one.
 - It shows the usage reading in `usage.json`, however old, and never takes a new reading.
 - It writes no shared usage files.
+- A delegated Pi also sends `x-pi-delegated: 1` on model requests, so the endpoint never saves or resumes a Claude session for it.
 
 When no endpoint answers, the request fails with one error, such as:
 
@@ -438,13 +451,15 @@ The state folder holds these files:
 | `holders.json` | The Pi windows that keep the endpoint running |
 | `startup-switches.json` | The model changes already announced |
 | `draining/` | The private ports of endpoints that are finishing their last turns |
+| `resumes/` | Digest-only resume notes and per-session `flock` locks when `resumeSessions` is on |
+| `session-cwd/` | Shared private working folder (`0700`) for persisted Claude Code sessions |
 | `endpoint.lock`, `usage.lock`, `paid-use.lock` | Locks that stop two processes from doing the same work |
 
 If you set `XDG_STATE_HOME` after the bridge has used `~/.local/state/pi-claude-sub`, the bridge uses the new folder and leaves the old one as it was. It fills the new folder with a fresh model list and usage reading. `script/setup --uninstall` removes both folders.
 
 ### The scratch folder
 
-Each conversation has a private scratch folder under `$TMPDIR/pi-claude-sub/`. It holds Claude Code's working folder. The bridge deletes it when the conversation's Claude Code process ends, and keeps nothing from it.
+Each conversation has a private scratch folder under `$TMPDIR/pi-claude-sub/`. It holds Claude Code's working folder when session persistence is off. Persisted sessions (`resumeSessions: true`) use `session-cwd/` in the state folder instead. The bridge deletes the scratch folder when the conversation's Claude Code process ends, and keeps nothing from it.
 
 The tool server's socket sits in a private `bcs-*` folder under `/tmp`, such as `/tmp/bcs-1a2b3c4d/s`, or under the folder that `--socket-root` names. That keeps the socket path within the 104 bytes macOS allows, however long `TMPDIR` is. Each folder holds an `owner.json` file at mode `0600` with the endpoint's process ID, start time and package name. The bridge removes the folder with its scratch folder.
 
