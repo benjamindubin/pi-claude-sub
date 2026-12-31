@@ -355,7 +355,7 @@ export function keychainState(environment: Record<string, string | undefined> = 
   const [program, args] = question;
   const out = spawnSync(program, args, {
     encoding: "utf8",
-    env: environment,
+    env: { ...environment, PATH: absolutePath(environment.PATH) },
     timeout: 5_000,
   });
   return keychainAnswer(

@@ -138,6 +138,24 @@ test("a program that <ENV>_SECURITY names is handed only the absolute entries of
   assert.deepEqual(ask(".:"), { locked: "false", handed: "/usr/bin:/bin kept" });
 });
 
+test("the Keychain check hands its program only the absolute entries of the PATH that is given", {
+  skip: process.platform !== "darwin",
+}, () => {
+  const home = tempDir("bridge-home-");
+  const chosen = tempDir("bridge-chosen-");
+  const handed = join(chosen, "handed");
+  const security = join(chosen, "security");
+  mkdirSync(join(home, "Library", "Keychains"), { recursive: true });
+  writeFileSync(join(home, "Library", "Keychains", "login.keychain-db"), "");
+  writeFileSync(security, `#!/bin/sh\necho "$PATH $BRIDGE_TEST_KEPT" > "${handed}"\n`, { mode: 0o755 });
+  const given = (/** @type {string} */ PATH) => {
+    endpoint.keychainState({ HOME: home, PATH, BRIDGE_TEST_KEPT: "kept", [`${ENV}_SECURITY`]: security });
+    return readFileSync(handed, "utf8").trim();
+  };
+  assert.equal(given(`:.:${chosen}:./bin:/usr/bin:`), `${chosen}:/usr/bin kept`);
+  assert.equal(given(".:"), "/usr/bin:/bin kept");
+});
+
 test("the endpoint's Python loads no module from the opened folder", () => {
   const opened = tempDir("bridge-opened-");
   const ran = join(tempDir("bridge-ran-"), "ran");
