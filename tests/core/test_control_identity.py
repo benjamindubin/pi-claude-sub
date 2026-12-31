@@ -602,12 +602,16 @@ class ControlRaceTest(ControlRaceFixture):
                     'content: "test", timestamp: Date.now()}]};\n'
                     "const controller = new AbortController();\n"
                     "for await (const _ of provider.streamSimple(model, context, "
-                    '{sessionId: "c1", signal: controller.signal})) {}\n'
+                    + (
+                        '{sessionId: "c1", signal: controller.signal, '
+                        "onPayload: (payload) => { controller.abort(); return payload; }})) {}\n"
+                        if action == "abort"
+                        else '{sessionId: "c1", signal: controller.signal})) {}\n'
+                    )
                     + (
                         'await handlers.session_shutdown({reason: "quit"});\n'
                         if action == "cancel"
-                        else ("controller.abort(); " if action == "abort" else "")
-                        + "await globalThis.__waitForGate(); "
+                        else "await globalThis.__waitForGate(); "
                         + 'await handlers.session_shutdown({reason: "reload"});\n'
                     )
                     + "process.exit(0);\n"
