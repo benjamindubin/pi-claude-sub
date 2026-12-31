@@ -2106,6 +2106,8 @@ class Session:
         self.calls: dict[str, Any] = {}  # tool-use id -> held MCP call
         self.call_ids: set[Any] = set()  # reserved from MCP acceptance through result delivery
         self.seen: set[Any] = set()
+        # What the last response reported of each model request it covered. A request can go on in the next response.
+        self.reported_requests: dict[Any, dict[str, Any]] = {}
         # Native observations not yet joined to an MCP call: (name, canonical args, context).
         self.seen_calls: list[Any] = []
         # Calls exposed before their native observation: (name, arguments).
@@ -3647,16 +3649,20 @@ class Session:
         # Pi in an extra message_delta field that the extension moves into the message's
         # diagnostics, which compaction does not read.
         consumed: dict[str, Any] = {}
+        # The request that `usage` belongs to, when the connector names it.
+        usage_request: Any = None
 
         def usage_now() -> dict[str, Any]:
             return {key: usage.get(key, 0) for key in USAGE_FIELDS}
 
         def consumed_now() -> dict[str, Any]:
+            # A request that began in the last response counts only with what that one had not reported yet.
             total = {key: 0 for key in USAGE_FIELDS}
-            for row in consumed.values():
+            for request_id, row in consumed.items():
+                before = self.reported_requests.get(request_id, {})
                 for key in USAGE_FIELDS:
-                    total[key] += row.get(key, 0)
-            return {"requests": len(consumed), **total}
+                    total[key] += max(0, row.get(key, 0) - before.get(key, 0))
+            return {"requests": len(consumed.keys() - self.reported_requests.keys()), **total}
 
         def start() -> None:
             nonlocal started
@@ -3714,6 +3720,9 @@ class Session:
             close_thinking()
             reported = usage_now()
             total = consumed_now()
+            before = self.reported_requests.get(usage_request)
+            # Requests without an id cannot be told apart, so none of them is taken for an earlier one.
+            self.reported_requests = {key: row for key, row in consumed.items() if key != ""}
             with self.lock:
                 self.receipt["response_usage"].append({"stop_reason": stop, **reported, "consumed": total})
             delta_payload: dict[str, Any] = {
@@ -3726,6 +3735,12 @@ class Session:
                     "schema": f"{SCHEMA_PREFIX}.consumed.v1",
                     **total,
                 }
+                if before is not None:
+                    # `usage` holds the whole request, as Pi needs it for the size of the context. This part of it is in
+                    # the last response's usage already.
+                    delta_payload[f"{WIRE_PREFIX}_consumed"]["repeated"] = {
+                        key: before.get(key, 0) for key in USAGE_FIELDS
+                    }
             out.event("message_delta", delta_payload)
             out.event("message_stop", {"type": "message_stop"})
 
@@ -3981,8 +3996,10 @@ class Session:
                 request_id = item[2] if len(item) > 2 else None
                 # Without an id the connector cannot tell requests apart: count one.
                 consumed[request_id if request_id is not None else ""] = dict(item[1])
+                usage_request = request_id
             elif kind == "context-usage":
                 usage = item[1]
+                usage_request = None
             elif kind == "consumed":
                 consumed[item[2]] = dict(item[1])
             elif kind == "progress":

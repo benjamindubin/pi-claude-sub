@@ -113,14 +113,17 @@ const server = createServer((request, response) => {
         });
       }
     }
+    const repeated = { input_tokens: 5, output_tokens: 1, cache_read_input_tokens: 90, cache_creation_input_tokens: 3 };
     send("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
     send("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hi" } });
     send("content_block_stop", { type: "content_block_stop", index: 0 });
     send("message_delta", {
       type: "message_delta",
       delta: { stop_reason: "end_turn" },
-      usage: { output_tokens: 1 },
-      [`${WIRE}_consumed`]: { input_tokens: 50, output_tokens: 7, requests: 3 },
+      usage: prompt.includes("SPLIT") ? { ...repeated, output_tokens: 9 } : { output_tokens: 1 },
+      [`${WIRE}_consumed`]: prompt.includes("SPLIT")
+        ? { input_tokens: 0, output_tokens: 8, requests: 0, repeated }
+        : { input_tokens: 50, output_tokens: 7, requests: 3 },
     });
     send("message_stop", { type: "message_stop" });
     response.end();
@@ -343,6 +346,19 @@ test("the total consumed reaches Pi as a diagnostic on the finished message", as
     (/** @type {any} */ d) => d.type === `${CONFIG.package}-consumed`,
   );
   assert.deepEqual(diagnostic?.details, { input_tokens: 50, output_tokens: 7, requests: 3 });
+});
+
+test("an answer that goes on with a counted request adds only the rest, and keeps the size of the context", async () => {
+  // The output costs 3 each, because the whole prompt is longer than 50 tokens.
+  const cost = { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 };
+  const priced = { ...model, cost: { ...cost, tiers: [{ ...cost, output: 3, inputTokensAbove: 50 }] } };
+  const events = await drain(provider.streamSimple(priced, context("SPLIT"), { sessionId: "conversation-1" }));
+  const { usage, diagnostics } = events.find((e) => e.type === "done").message;
+  assert.deepEqual([usage.input, usage.output, usage.cacheRead, usage.cacheWrite], [0, 8, 0, 0]);
+  assert.equal(usage.totalTokens, 107);
+  assert.ok(Math.abs(usage.cost.total - 24 / 1e6) < 1e-12, `${usage.cost.total}`);
+  const told = diagnostics.find((/** @type {any} */ d) => d.type === `${CONFIG.package}-consumed`);
+  assert.deepEqual(told.details, { input_tokens: 0, output_tokens: 8, requests: 0 });
 });
 
 test("a CLI error reaches Pi as its own readable line, not as JSON", async () => {

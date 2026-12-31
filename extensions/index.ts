@@ -31,8 +31,9 @@
 //      alone. A delegated Pi checks package, protocol and instance only, and waits out a drain unless it still has a
 //      live session there. A Pi with an unwritable state folder checks the full identity. Neither starts a process,
 //      takes a lock, holds the endpoint or writes usage files. Both use saved models and cached usage.
-//   5. Usage. The usage on each message stays the last model request's context size, which Pi's compaction reads.
-//      The response's total consumed over every model request goes into the message's diagnostics.
+//   5. Usage. The totalTokens on each message stay the last model request's context size, which Pi's compaction reads.
+//      The response's total consumed over every model request goes into the message's diagnostics. A request that
+//      began in the last message counts there, and this one adds only the rest.
 //   6. Subscription usage. The extension publishes `subscription-usage` snapshots for this provider's model in use:
 //      the selected model, or, with a router's virtual model selected, the physical model that wrote the latest
 //      answer. It shows a short status line until a reader asks for snapshots, and keeps usage files fresh in the
@@ -55,6 +56,7 @@ import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import {
   type AssistantMessageEventStream,
   anthropicMessagesApi,
+  calculateCost,
   createAssistantMessageEventStream,
 } from "@earendil-works/pi-ai/compat";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
@@ -958,6 +960,26 @@ export function followNewestRelease(): boolean {
 
 // ── The extension ────────────────────────────────────────────────────────────────────────────────────────────
 
+/** Take out of `usage` what the last message holds of the same model request, so that Pi's sums count it once.
+ * totalTokens stays, because Pi reads the size of the context from it. */
+const countOnce = (model: any, usage: any, repeated: any) => {
+  const before = {
+    input: repeated.input_tokens,
+    output: repeated.output_tokens,
+    cacheRead: repeated.cache_read_input_tokens,
+    cacheWrite: repeated.cache_creation_input_tokens,
+    cacheWrite1h: Math.min(usage.cacheWrite1h ?? 0, repeated.cache_creation_input_tokens),
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  // Both costs are those of the whole prompt, because its length can decide the price.
+  calculateCost(model, before);
+  for (const key of ["input", "output", "cacheRead", "cacheWrite", "cacheWrite1h"] as const)
+    if (typeof usage[key] === "number") usage[key] = Math.max(0, usage[key] - before[key]);
+  for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const)
+    usage.cost[key] = Math.max(0, usage.cost[key] - before.cost[key]);
+};
+
 export default function (pi: ExtensionAPI): void {
   const sessions = new Set<string>(); // Pi session ids this instance has seen start
   let generation = Date.now();
@@ -1142,9 +1164,11 @@ export default function (pi: ExtensionAPI): void {
           }
           if ((event.type === "done" || event.type === "error") && consumed) {
             const message: any = event.type === "done" ? event.message : event.error;
+            const { repeated, ...details } = consumed as Json;
+            if (repeated && message.usage) countOnce(model, message.usage, repeated);
             message.diagnostics = [
               ...(message.diagnostics ?? []),
-              { type: `${PACKAGE}-consumed`, timestamp: Date.now(), details: consumed },
+              { type: `${PACKAGE}-consumed`, timestamp: Date.now(), details },
             ];
           }
           if (event.type === "done" || event.type === "error") {
