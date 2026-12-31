@@ -66,6 +66,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
@@ -266,6 +267,17 @@ def interrupt(step: str) -> None:
         sys.exit(1)
 
 
+class EndpointServer(ThreadingHTTPServer):
+    """Binds as the real endpoint does: without HTTPServer's reverse lookup of the address, which can take longer than
+    a test waits when the name service of the Mac does not answer."""
+
+    allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def endpoint(args: list[str]) -> int:
     port = int(args[args.index("--port") + 1])
     if port in FORBIDDEN:
@@ -427,8 +439,7 @@ def endpoint(args: list[str]) -> int:
                     current["instance"] = secrets.token_hex(16)
                     drained_at.clear()
 
-    ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = EndpointServer(("127.0.0.1", port), Handler)
 
     def terminate(*_: Any) -> None:
         if open_turns() > 0:
