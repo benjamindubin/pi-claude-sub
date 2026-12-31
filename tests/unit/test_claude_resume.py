@@ -714,18 +714,18 @@ class ResumeStorageAndLeaseTest(unittest.TestCase):
 
                 # 4. Second endpoint concurrently taking an unreferenced lock while sweeper runs:
                 #    once the second endpoint acquires racing_id, a third process must NEVER also acquire it.
-                racer_lock_init = claude_resume.SessionLease.try_acquire(state_dir, racing_id)
-                assert racer_lock_init is not None
-                racer_lock_init.release()
-                racer_stop = state_dir / "racer-stop"
-                racer_started = state_dir / "racer-started"
+                rival_lock_init = claude_resume.SessionLease.try_acquire(state_dir, racing_id)
+                assert rival_lock_init is not None
+                rival_lock_init.release()
+                rival_stop = state_dir / "rival-stop"
+                rival_started = state_dir / "rival-started"
                 ep_dir = str(ROOT / "endpoint")
                 core_dir = str(ROOT / "endpoint" / "core")
-                racer_code = (
+                rival_code = (
                     f"import os, sys, time; sys.path[:0] = [{ep_dir!r}, {core_dir!r}]; "
                     "from pathlib import Path; import claude_resume; "
-                    f"state = Path({str(state_dir)!r}); stop = Path({str(racer_stop)!r}); "
-                    f"Path({str(racer_started)!r}).write_text('ok', encoding='utf-8'); "
+                    f"state = Path({str(state_dir)!r}); stop = Path({str(rival_stop)!r}); "
+                    f"Path({str(rival_started)!r}).write_text('ok', encoding='utf-8'); "
                     "taken = 0\n"
                     "while not stop.exists():\n"
                     f"    lease = claude_resume.SessionLease.try_acquire(state, {racing_id!r})\n"
@@ -741,28 +741,28 @@ class ResumeStorageAndLeaseTest(unittest.TestCase):
                     "        lease.release()\n"
                     "print(taken)\n"
                 )
-                racer = subprocess.Popen(
-                    [sys.executable, "-c", racer_code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+                rival = subprocess.Popen(
+                    [sys.executable, "-c", rival_code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
                 )  # nosec B603
                 try:
                     deadline = time.monotonic() + 10
-                    while not racer_started.exists():
-                        self.assertLess(time.monotonic(), deadline, "racer child did not start")
+                    while not rival_started.exists():
+                        self.assertLess(time.monotonic(), deadline, "rival child did not start")
                         time.sleep(0.01)
                     removed_total = 0
                     for _ in range(25):
                         removed_total += claude_resume.sweep_stale_locks(state_dir)
                         time.sleep(0.002)
-                    racer_stop.write_text("stop", encoding="utf-8")
-                    out, err = racer.communicate(timeout=10)
+                    rival_stop.write_text("stop", encoding="utf-8")
+                    out, err = rival.communicate(timeout=10)
                     self.assertEqual(
-                        racer.returncode, 0, f"racer saw inconsistent lock: rc={racer.returncode} err={err}"
+                        rival.returncode, 0, f"rival saw inconsistent lock: rc={rival.returncode} err={err}"
                     )
                     self.assertGreater(int(out.strip() or "0"), 0)
                 finally:
-                    if racer.poll() is None:
-                        racer.kill()
-                        racer.wait(timeout=10)
+                    if rival.poll() is None:
+                        rival.kill()
+                        rival.wait(timeout=10)
 
                 # Verify sweep outcomes for stale, noted, and held locks.
                 self.assertGreaterEqual(removed_total, 1)
