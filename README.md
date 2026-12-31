@@ -117,7 +117,7 @@ script/setup --uninstall
 
 Run this before you delete the folder. It removes the package from Pi, its settings and saved data, and the background service if you installed it. Add `--keep-settings` to keep your settings. If you cloned the repository, the folder stays, and you can then delete it. If you installed from npm, run the command in the folder that `pi list` shows.
 
-If a reply is still running, setup says what it kept. Run the command again when the reply ends. The reference page covers [what else can hold it up](docs/reference.md#uninstall).
+Any transcripts Claude Code saved under `~/.claude/projects/` while `resumeSessions` was on stay after an uninstall. If a reply is still running, setup says what it kept. Run the command again when the reply ends. The reference page covers [what else can hold it up](docs/reference.md#uninstall).
 
 ## Works well with
 

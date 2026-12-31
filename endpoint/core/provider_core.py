@@ -1228,6 +1228,9 @@ class Connector:
         (SystemExit2), or log what is missing and let the endpoint start, so that each request it cannot serve
         is refused with the reason and the fix, and the endpoint serves the moment the dependency is installed."""
 
+    def on_startup(self, state_dir: Path) -> None:
+        """Run startup housekeeping for `state_dir` once the endpoint's state folder is ready."""
+
     def models(self) -> tuple[Any, ...]:
         raise NotImplementedError
 
@@ -6987,6 +6990,8 @@ def serve(args: argparse.Namespace, connectors: list[Any]) -> int:
     if removed_sockets:
         noun = "folder" if removed_sockets == 1 else "folders"
         log(f"removed {removed_sockets} orphaned socket {noun} under {socket_root}")
+    for connector in connectors:
+        connector.on_startup(folder)
     open_files = allow_open_files()
     provider = Provider(
         folder,

@@ -15,9 +15,9 @@ input) by a thin Node worker, `claude_sdk_worker.mjs`, which this connector star
     holds no token. Isolation comes from the SDK's options: no built-in tools, no setting
     sources, strict MCP config, permission mode `dontAsk`, no slash commands, and a replaced
     environment that turns off CLAUDE.md files and auto memory. Session persistence stays off
-    by default (`persistSession: false`), and turns on only for interactive bound conversations
-    when `resumeSessions` is `true` in `pi-claude-sub.json` (never for delegated runs or
-    one-shot requests), with an explicit UUID `sessionId` or `resume` + `resumeSessionAt`,
+    by default (`persistSession: false`), and turns on only for bound conversations outside a
+    delegated run when `resumeSessions` is `true` in `pi-claude-sub.json` (never for delegated
+    runs or one-shot requests), with an explicit UUID `sessionId` or `resume` + `resumeSessionAt`,
     digest-only notes in `state_dir/resumes/`, and per-session `flock` leases (`claude_resume.py`);
   * billing safety: the environment carries no API key, auth token or base URL, and the worker
     sends no user message until Claude Code's init and account info show the subscription
@@ -480,7 +480,7 @@ NO_RESUME_FALLBACK_OUTCOMES = (
 )
 
 
-def native_env(launch: dict[str, Any], fixture: bool, *, tool_wait: float) -> dict[str, str]:
+def native_env(launch: dict[str, Any], fixture: bool, *, tool_wait: float, delegated: bool = False) -> dict[str, str]:
     """The worker's and the native's whole environment. The user's own HOME, USER and config folder keep
     Claude Code's login. Loopback fixtures have a separate HOME. From the caller's environment only LANG
     (else en_US.UTF-8) and the temporary folder
@@ -519,6 +519,7 @@ def native_env(launch: dict[str, Any], fixture: bool, *, tool_wait: float) -> di
         "MCP_TOOL_TIMEOUT": str(int((tool_wait + 120) * 1000)),
         # The worker checks the account before the first message, except in fixture mode.
         "PI_BRIDGE_ACCOUNT_CHECK": "0" if fixture else "1",
+        **({"PI_DELEGATED_RUN": "1"} if (delegated or os.environ.get("PI_DELEGATED_RUN") == "1") else {}),
         **({} if system_certificates() else {"CLAUDE_CODE_CERT_STORE": "bundled"}),
         **launch["env"],
     }
@@ -1654,6 +1655,9 @@ class ClaudeConnector(Connector):
         except ProviderError as exc:
             log(f"{PROVIDER_ID} will refuse requests: {exc}")
 
+    def on_startup(self, state_dir: Path) -> None:
+        claude_resume.sweep_stale_locks(state_dir)
+
     def models(self) -> tuple[Any, ...]:
         saved = provider_core.read_catalog(PROVIDER_ID)
         entries = saved["models"] if saved else self.seed_models()
@@ -1935,9 +1939,6 @@ class ClaudeConnector(Connector):
         session.receipt["claude_code_version"] = version
         system = system_text(body.get("system"))
         tools = session.receipt["tools_offered"]
-        tool_defs = provider_core.request_tools(body)
-        system_digest = claude_resume.digest_text(system)
-        tools_digest = claude_resume.digest_tools(tool_defs)
         raw_messages = body.get("messages") or []
 
         # Decide whether this session may persist and whether an existing saved Claude session matches.
@@ -1952,12 +1953,17 @@ class ClaudeConnector(Connector):
         resuming = False
         claude_session_id: str | None = None
         resume_at: str | None = None
+        system_digest: str | None = None
+        tools_digest: str | None = None
         resume_reason = "disabled"
         prompt_messages: list[Any] = raw_messages
         cwd = session.dir / "cwd"
 
         try:
             if may_persist and account is not None and isinstance(version, str) and version:
+                tool_defs = provider_core.request_tools(body)
+                system_digest = claude_resume.digest_text(system)
+                tools_digest = claude_resume.digest_tools(tool_defs)
                 try:
                     stable_cwd = claude_resume.resume_cwd(session.provider.state_dir)
                 except OSError as exc:
@@ -2040,7 +2046,7 @@ class ClaudeConnector(Connector):
             if tools:
                 options["allowedTools"] = [MCP_PREFIX + t for t in tools]
             tool_wait = provider_core.PI_BACKSTOP_SECONDS if session.pi_conversation else session.provider.idle_timeout
-            env = native_env(launch, self.fixture_mode, tool_wait=tool_wait)
+            env = native_env(launch, self.fixture_mode, tool_wait=tool_wait, delegated=session.delegated)
             session.extra["secrets"] = secret_values(launch["env"])
             # The receipt writer removes these values from every receipt.
             provider_core.register_secrets(session.extra["secrets"])

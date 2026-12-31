@@ -90,7 +90,7 @@ The `subscription-usage` event and the shared usage files are contracts with oth
 
 Claude Code saves a long tool result to a file and gives Claude the file's path and a preview of the first 2 KB. Claude then reads the file with a tool that Pi offers. On its own, Claude Code does this above 50,000 characters. Pi shortens the output of its shell and read tools to 51,200 bytes, so a result that Pi had just shortened could be cut a second time.
 
-The bridge declares 60,000 characters for every tool, in the tool's `anthropic/maxResultSizeChars` metadata. What Pi has shortened reaches Claude whole, and a larger result still goes to a file. The endpoint removes the file when the conversation's Claude Code process ends.
+The bridge declares 60,000 characters for every tool, in the tool's `anthropic/maxResultSizeChars` metadata. What Pi has shortened reaches Claude whole, and a larger result still goes to a file. With session persistence off, the endpoint removes the file when the conversation's Claude Code process ends. When [`resumeSessions`](settings.md#the-settings-file) is `true`, large tool results stay on disk with the saved session under `~/.claude/projects/`.
 
 ## At a limit
 
@@ -208,18 +208,6 @@ The endpoint reserves a private directory under `~/.claude/projects/` for each n
 
 If Claude Code still holds the directory open when the session closes, cleanup waits for it in the background. At startup, an endpoint removes abandoned directories that carry the bridge's marker. It skips directories still held open by a running endpoint, worker, or Claude Code process. A later startup can remove a skipped directory after those processes stop. The endpoint does not remove unmarked project directories or change Claude Code's settings or sign-in.
 
-### Resuming saved sessions
-
-When `resumeSessions` is `true` in `pi-claude-sub.json`, interactive bound conversations run Claude Code with `persistSession: true`, an explicit UUID `sessionId`, and the shared private working folder `session-cwd/` in the state folder. Claude Code writes its transcript under `~/.claude/projects/` and the endpoint leaves that directory intact. Delegated runs (`PI_DELEGATED_RUN=1` or `x-pi-delegated: 1`) and one-shot requests never persist or resume sessions.
-
-After each turn finishes cleanly (`end_turn`), the bridge writes an atomic `0600` note in `resumes/` under the state folder. The note holds only digests and identifiers: the Pi conversation id, Claude session id, last finished assistant message UUID (`resume_at`), normalized message count, SHA-256 digest of that prefix, model, selector, effort, thinking setting, system prompt digest, tool list digest, opaque Claude account id, Claude Code version, and working folder. No conversation text, system prompt, or tool schema is stored. Held tool calls and interrupted answers never update the note.
-
-When a new Claude Code process starts for a bound conversation, it passes `resume` and `resumeSessionAt` with only the new user messages if every field in the note matches and Pi's history extends the noted prefix with user messages carrying no tool results. Any mismatch starts a fresh session without an error, including compaction, `/tree` branch changes, edited history, or a changed model, effort, thinking setting, system prompt, tool list, account, or Claude Code version. When the fresh turn finishes, it replaces the note with the new session.
-
-Each Claude session id takes a non-blocking exclusive `flock` on `resumes/claude-<id>.lock` (`0600`) for the session's life. If two Pi windows open the same conversation at once, the second window cannot take that lock and starts its own fresh Claude session. If a process is killed and leaves the lock file behind, the operating system releases the `flock`, so the next process acquires it and resumes cleanly.
-
-If a resumed Claude Code process fails or exits before sending any output to Pi, such as when `~/.claude/projects/` was deleted, the bridge falls back to a fresh session with Pi's full history in the same response without an error. Billing, authentication, usage-limit, thinking-required, cancellation, and post-output errors never fall back.
-
 A Pi window uses a running endpoint only when the endpoint writes the same state folder, runs from the same package folder, and started from the same `bridge.json`, `package.json`, `package-lock.json`, `messages.json` and `endpoint/` files as are on disk now. A window makes this check when a session starts and before each request.
 
 An endpoint also records at startup whether it started in a session with a locked login Keychain. On `/status`, `keychain_locked` is `true` when macOS would not open the login Keychain in that session, as over SSH, and no sign-in file was usable. A `false` reading does not show that Claude Code is signed in or that the Keychain was open. An endpoint with a usable sign-in file, or on a Mac with no login Keychain, reports `false` too.
@@ -237,6 +225,18 @@ The old endpoint exits after its last turn, with no time limit. If it cannot ope
 Pi asks the endpoint's `/status` before each use and gives each request 0.8 seconds. When no answer comes within Pi's 15-second start limit, the error counts the unanswered requests by what each got: no answer in time, a reset or a closed connection. It also gives the longest time Pi's own event loop was held up meanwhile. A long hold-up points at the Pi, which could not read an answer in time; short hold-ups point at the endpoint.
 
 The log line that says what the endpoint is `listening on` ends with its scheduling priority, as `ps` reports it at that moment. macOS moves a process's priority with load, so a later reading can differ. On macOS an endpoint a Pi window started runs at 31. One started under a launchd job with no `ProcessType` runs at 20, and under load it can leave `/status` unanswered for many seconds. When a `/status` answer comes after its client gave up, the log gets one line with how long the answer took and how many sessions and threads the endpoint had.
+
+### Resuming saved sessions
+
+When `resumeSessions` is `true` in `pi-claude-sub.json`, every bound conversation outside a delegated run (`pi -p` included) runs Claude Code with `persistSession: true`, an explicit UUID `sessionId`, and the shared private working folder `session-cwd/` in the state folder. Claude Code writes its transcript and large tool results under `~/.claude/projects/` and the endpoint leaves that directory intact. Delegated runs (`PI_DELEGATED_RUN=1` or `x-pi-delegated: 1`) and one-shot requests never persist or resume sessions.
+
+After each turn finishes cleanly (`end_turn`), the bridge writes an atomic `0600` note in `resumes/` under the state folder. The note holds only digests and identifiers: the Pi conversation id, Claude session id, last finished assistant message UUID (`resume_at`), normalized message count, SHA-256 digest of that prefix, model, selector, effort, thinking setting, system prompt digest, tool list digest, opaque Claude account id, Claude Code version, and working folder. No conversation text, system prompt, or tool schema is stored. Held tool calls and interrupted answers never update the note.
+
+When a new Claude Code process starts for a bound conversation, it passes `resume` and `resumeSessionAt` with only the new user messages if every field in the note matches and Pi's history extends the noted prefix with user messages carrying no tool results. Any mismatch starts a fresh session without an error, including compaction, `/tree` branch changes, edited history, or a changed model, effort, thinking setting, system prompt, tool list, account, or Claude Code version. When the fresh turn finishes, it replaces the note with the new session.
+
+Each Claude session id takes a non-blocking exclusive `flock` on `resumes/claude-<id>.lock` (`0600`) for the session's life. If two Pi windows open the same conversation at once, the second window cannot take that lock and starts its own fresh Claude session. If a process is killed and leaves the lock file behind, the operating system releases the `flock`, so the next process acquires it and resumes cleanly. At startup, the endpoint removes unlocked lock files that no current note names.
+
+If a resumed Claude Code process fails or exits before sending any output to Pi, such as when `~/.claude/projects/` was deleted, the bridge falls back to a fresh session with Pi's full history in the same response without an error. Billing, authentication, usage-limit, thinking-required, cancellation, and post-output errors never fall back.
 
 ### Uninstall
 

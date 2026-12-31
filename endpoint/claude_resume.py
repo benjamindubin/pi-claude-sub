@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -29,6 +30,11 @@ RESUME_SCHEMA = f"{provider_core.SCHEMA_PREFIX}.resume.v1"
 RESUME_DIR_NAME = "resumes"
 SESSION_CWD_NAME = "session-cwd"
 UUID_PATTERN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+LOCK_FILE_PATTERN = re.compile(
+    r"^claude-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$",
+    re.IGNORECASE,
+)
+LEASE_RETRY_ATTEMPTS = 8
 
 _LEASE_LOCK = threading.Lock()
 _ACTIVE_LEASES: set[tuple[str, str]] = set()
@@ -63,15 +69,15 @@ def is_uuid(value: Any) -> bool:
 
 
 def digest_messages(normalized: list[Any]) -> str:
-    return hashlib.sha256(provider_core.canonical(normalized).encode("utf-8")).hexdigest()
+    return hashlib.sha256(provider_core.canonical(normalized).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def digest_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def digest_tools(tools: list[Any]) -> str:
-    return hashlib.sha256(provider_core.canonical(tools).encode("utf-8")).hexdigest()
+    return hashlib.sha256(provider_core.canonical(tools).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def tail_after_normalized_prefix(raw_messages: list[Any], count: int) -> list[Any]:
@@ -174,7 +180,7 @@ def resume_cwd(state_dir: Path) -> Path:
 
 
 def note_path(state_dir: Path, pi_conversation: str) -> Path:
-    key = hashlib.sha256(pi_conversation.encode("utf-8")).hexdigest()
+    key = hashlib.sha256(pi_conversation.encode("utf-8", "surrogatepass")).hexdigest()
     return resume_dir(state_dir) / f"conv-{key}.json"
 
 
@@ -273,20 +279,35 @@ class SessionLease:
             if key in _ACTIVE_LEASES:
                 return None
             _ACTIVE_LEASES.add(key)
-        fd: int | None = None
-        try:
-            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(lock_path, flags, 0o600)
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return cls(lock_path, fd, key)
-        except OSError:
-            if fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-            with _LEASE_LOCK:
-                _ACTIVE_LEASES.discard(key)
-            return None
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        for _ in range(LEASE_RETRY_ATTEMPTS):
+            fd: int | None = None
+            try:
+                fd = os.open(lock_path, flags, 0o600)
+                os.fchmod(fd, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) and not _same_inode(fd, lock_path):
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
+                        continue
+                    raise
+                if not _same_inode(fd, lock_path):
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    continue
+                return cls(lock_path, fd, key)
+            except OSError:
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                with _LEASE_LOCK:
+                    _ACTIVE_LEASES.discard(key)
+                return None
+        with _LEASE_LOCK:
+            _ACTIVE_LEASES.discard(key)
+        return None
 
     def release(self) -> None:
         with self._lock:
@@ -301,3 +322,93 @@ class SessionLease:
         finally:
             with _LEASE_LOCK:
                 _ACTIVE_LEASES.discard(self._key)
+
+
+def _same_inode(fd: int, path: Path) -> bool:
+    """True when `fd` still refers to the exact file currently linked at `path`."""
+    try:
+        fd_stat = os.fstat(fd)
+        path_stat = os.lstat(path)
+    except OSError:
+        return False
+    return (fd_stat.st_dev, fd_stat.st_ino) == (path_stat.st_dev, path_stat.st_ino)
+
+
+def _referenced_claude_ids(folder: Path) -> set[str]:
+    """The lowercase Claude session IDs named by current resume notes in `folder`."""
+    ids: set[str] = set()
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return ids
+    for entry in entries:
+        if not entry.name.startswith("conv-") or not entry.name.endswith(".json"):
+            continue
+        try:
+            data = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("schema") == RESUME_SCHEMA:
+            sid = data.get("claude_session_id")
+            if is_uuid(sid):
+                ids.add(str(sid).lower())
+    return ids
+
+
+def _try_unlink_stale_lock(folder: Path, entry: Path, sid_lower: str) -> bool:
+    """Remove `entry` only if unlocked, unreferenced, not held in-process, and still the same inode."""
+    try:
+        lock_path = entry.resolve()
+    except OSError:
+        return False
+    key = (str(lock_path), sid_lower)
+    with _LEASE_LOCK:
+        if key in _ACTIVE_LEASES:
+            return False
+    fd: int | None = None
+    removed = False
+    try:
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, flags)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with _LEASE_LOCK:
+            still_free = key not in _ACTIVE_LEASES
+        if still_free and _same_inode(fd, lock_path) and sid_lower not in _referenced_claude_ids(folder):
+            os.unlink(lock_path)
+            removed = True
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    return removed
+
+
+def sweep_stale_locks(state_dir: Path) -> int:
+    """Remove unlocked `claude-<uuid>.lock` files in `state_dir/resumes/` that no current note names.
+
+    Locks named by any current note or held by any live process stay untouched. Each candidate lock is
+    acquired non-blockingly and re-verified against its inode and current notes before unlinking, while
+    `SessionLease.try_acquire` verifies its inode after locking so concurrent endpoints never share an
+    unlinked lock file.
+    """
+    folder = resume_dir(state_dir)
+    if not folder.is_dir():
+        return 0
+    referenced = _referenced_claude_ids(folder)
+    removed = 0
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        match = LOCK_FILE_PATTERN.fullmatch(entry.name)
+        if not match:
+            continue
+        sid_lower = match.group(1).lower()
+        if sid_lower in referenced:
+            continue
+        if _try_unlink_stale_lock(folder, entry, sid_lower):
+            removed += 1
+    return removed

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import fcntl
 import http.client
 import json
 import os
@@ -117,6 +118,20 @@ class ResumeMatchTableTest(unittest.TestCase):
         self.assertNotEqual(claude_resume.digest_text("sys A"), claude_resume.digest_text("sys B"))
         other_tools = [{**TOOLS[0], "description": "Read a file differently"}]
         self.assertNotEqual(claude_resume.digest_tools(TOOLS), claude_resume.digest_tools(other_tools))
+
+    def test_digests_accept_lone_surrogates(self) -> None:
+        d_text_a = claude_resume.digest_text("before \ud800 after")
+        d_text_b = claude_resume.digest_text("before \ud801 after")
+        self.assertEqual(len(d_text_a), 64)
+        self.assertNotEqual(d_text_a, d_text_b)
+        d_tools_a = claude_resume.digest_tools([{"name": "read", "description": "desc \ud800"}])
+        d_tools_b = claude_resume.digest_tools([{"name": "read", "description": "desc \ud801"}])
+        self.assertEqual(len(d_tools_a), 64)
+        self.assertNotEqual(d_tools_a, d_tools_b)
+        d_msgs_a = claude_resume.digest_messages([("user", [("text", "msg \ud800")])])
+        d_msgs_b = claude_resume.digest_messages([("user", [("text", "msg \ud801")])])
+        self.assertEqual(len(d_msgs_a), 64)
+        self.assertNotEqual(d_msgs_a, d_msgs_b)
 
     def test_matching_rule_table(self) -> None:
         def mutate_request(req: claude_resume.ResumeRequest, **changes: Any) -> claude_resume.ResumeRequest:
@@ -548,14 +563,15 @@ class ResumeStorageAndLeaseTest(unittest.TestCase):
             session = provider_core.Session(provider, connector, body, model, launch, one_shot=False)
             session.bind("conv-leak", 1)
 
-            with (
-                mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(agent_dir)}),
-                mock.patch.object(
-                    claude_connector,
-                    "check_worker",
-                    side_effect=provider_core.ProviderError(424, "api_error", "missing worker"),
-                ),
-            ):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(agent_dir)}))
+                stack.enter_context(
+                    mock.patch.object(
+                        claude_connector,
+                        "check_worker",
+                        side_effect=provider_core.ProviderError(424, "api_error", "missing worker"),
+                    )
+                )
                 with self.assertRaises(provider_core.ProviderError):
                     connector.start(session, body, launch, bridge=None)
                 session.close("error", "missing worker")
@@ -578,6 +594,285 @@ class ResumeStorageAndLeaseTest(unittest.TestCase):
             self.assertIsNotNone(after_close, "lease leaked when session closed before proc existed")
             assert after_close is not None
             after_close.release()
+
+    def test_start_skips_resume_digests_when_setting_is_off(self) -> None:
+        with scratch_folder("resume-skip-digests-") as root:
+            state_dir = root / "state"
+            agent_dir = root / "agent"
+            agent_dir.mkdir(mode=0o700)
+            (agent_dir / "pi-claude-sub.json").write_text(
+                json.dumps({"docsTrim": True, "resumeSessions": False}) + "\n", encoding="utf-8"
+            )
+            connector = claude_connector.ClaudeConnector()
+            connector.fixture_mode = True
+            provider = provider_core.Provider(
+                state_dir=state_dir,
+                session_root=root / "sessions",
+                idle_timeout=60,
+                connectors=[connector],
+                fixture_mode=True,
+                socket_root=root / "sockets",
+            )
+            body: dict[str, Any] = {
+                "model": RESUME_MODEL,
+                "stream": True,
+                "system": "prompt with lone surrogate \ud800",
+                "tools": [{"name": "read", "description": "tool \ud800", "input_schema": {"type": "object"}}],
+                "messages": [_user("hi")],
+            }
+            launch: dict[str, Any] = {
+                "exe": root / "claude",
+                "env": {},
+                "auth": "fixture-loopback-api-key",
+                "fixture_home": root / "claude-home",
+                "version": "2.1.319",
+            }
+            model = {
+                **connector.resolve_model(body),
+                "identity": connector.expected_identity({"selector": RESUME_MODEL}, launch),
+            }
+            session = provider_core.Session(provider, connector, body, model, launch, one_shot=False)
+            session.bind("conv-off", 1)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(agent_dir)}))
+                stack.enter_context(
+                    mock.patch.object(claude_resume, "digest_text", side_effect=AssertionError("digest_text called"))
+                )
+                stack.enter_context(
+                    mock.patch.object(claude_resume, "digest_tools", side_effect=AssertionError("digest_tools called"))
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        claude_connector,
+                        "check_worker",
+                        side_effect=provider_core.ProviderError(424, "api_error", "stop before spawn"),
+                    )
+                )
+                with self.assertRaises(provider_core.ProviderError):
+                    connector.start(session, body, launch, bridge=None)
+                session.close("error", "stop before spawn")
+
+    def test_sweep_stale_locks_removes_unreferenced_unlocked_and_keeps_live_or_noted(self) -> None:
+        stale_id = "11111111-1111-4111-8111-111111111111"
+        noted_id = "22222222-2222-4222-8222-222222222222"
+        held_id = "33333333-3333-4333-8333-333333333333"
+        racing_id = "44444444-4444-4444-8444-444444444444"
+        with scratch_folder("resume-sweep-") as state_dir:
+            folder = claude_resume.resume_dir(state_dir)
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # 1. Stale unreferenced unlocked lock file -> must be removed.
+            stale_lease = claude_resume.SessionLease.try_acquire(state_dir, stale_id)
+            assert stale_lease is not None
+            stale_lock = stale_lease.path
+            stale_lease.release()
+            self.assertTrue(stale_lock.exists())
+
+            # 2. Lock file referenced by a current note -> must stay.
+            noted_lease = claude_resume.SessionLease.try_acquire(state_dir, noted_id)
+            assert noted_lease is not None
+            noted_lock = noted_lease.path
+            noted_lease.release()
+            note = claude_resume.build_resume_note(
+                claude_resume.ResumeRequest(
+                    pi_conversation="conv-noted",
+                    normalized_messages=provider_core.normalized_messages([_user("hi"), _assistant("yo")]),
+                    model=RESUME_MODEL,
+                    selector=RESUME_MODEL,
+                    effort=None,
+                    thinking={"type": "disabled"},
+                    system_digest=claude_resume.digest_text(SYSTEM_PROMPT),
+                    tools_digest=claude_resume.digest_tools([]),
+                    account=ACCOUNT,
+                    claude_code_version="2.1.319",
+                    cwd="/var/state/session-cwd",
+                ),
+                claude_session_id=noted_id,
+                resume_at=RESUME_AT,
+            )
+            self.assertTrue(claude_resume.write_resume_note(state_dir, note))
+
+            # 3. Unreferenced lock actively held by another OS process -> must stay.
+            held_ready = state_dir / "held-ready"
+            held_release = state_dir / "held-release"
+            holder_code = (
+                f"import sys, time; sys.path[:0] = [{str(ROOT / 'endpoint')!r}, {str(ROOT / 'endpoint' / 'core')!r}]; "
+                "from pathlib import Path; import claude_resume; "
+                f"lease = claude_resume.SessionLease.try_acquire(Path({str(state_dir)!r}), {held_id!r}); "
+                "assert lease is not None; "
+                f"Path({str(held_ready)!r}).write_text(str(lease.path), encoding='utf-8'); "
+                f"deadline = time.monotonic() + 15\n"
+                f"while not Path({str(held_release)!r}).exists() and time.monotonic() < deadline: time.sleep(0.02)\n"
+                "lease.release()"
+            )
+            holder = subprocess.Popen([sys.executable, "-c", holder_code])  # nosec B603
+            try:
+                deadline = time.monotonic() + 10
+                while not held_ready.exists():
+                    self.assertLess(time.monotonic(), deadline, "holder child did not acquire held_id")
+                    time.sleep(0.02)
+                held_lock = Path(held_ready.read_text(encoding="utf-8"))
+
+                # 4. Second endpoint concurrently taking an unreferenced lock while sweeper runs:
+                #    once the second endpoint acquires racing_id, a third process must NEVER also acquire it.
+                racer_lock_init = claude_resume.SessionLease.try_acquire(state_dir, racing_id)
+                assert racer_lock_init is not None
+                racer_lock_init.release()
+                racer_stop = state_dir / "racer-stop"
+                racer_started = state_dir / "racer-started"
+                ep_dir = str(ROOT / "endpoint")
+                core_dir = str(ROOT / "endpoint" / "core")
+                racer_code = (
+                    f"import os, sys, time; sys.path[:0] = [{ep_dir!r}, {core_dir!r}]; "
+                    "from pathlib import Path; import claude_resume; "
+                    f"state = Path({str(state_dir)!r}); stop = Path({str(racer_stop)!r}); "
+                    f"Path({str(racer_started)!r}).write_text('ok', encoding='utf-8'); "
+                    "taken = 0\n"
+                    "while not stop.exists():\n"
+                    f"    lease = claude_resume.SessionLease.try_acquire(state, {racing_id!r})\n"
+                    "    if lease is not None:\n"
+                    "        taken += 1\n"
+                    "        if not lease.path.exists():\n"
+                    "            sys.exit(11)\n"
+                    "        if os.fstat(lease.fd).st_ino != os.lstat(lease.path).st_ino:\n"
+                    "            sys.exit(13)\n"
+                    f"        if claude_resume.SessionLease.try_acquire(state, {racing_id!r}) is not None:\n"
+                    "            sys.exit(12)\n"
+                    "        time.sleep(0.002)\n"
+                    "        lease.release()\n"
+                    "print(taken)\n"
+                )
+                racer = subprocess.Popen(
+                    [sys.executable, "-c", racer_code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+                )  # nosec B603
+                try:
+                    deadline = time.monotonic() + 10
+                    while not racer_started.exists():
+                        self.assertLess(time.monotonic(), deadline, "racer child did not start")
+                        time.sleep(0.01)
+                    removed_total = 0
+                    for _ in range(25):
+                        removed_total += claude_resume.sweep_stale_locks(state_dir)
+                        time.sleep(0.002)
+                    racer_stop.write_text("stop", encoding="utf-8")
+                    out, err = racer.communicate(timeout=10)
+                    self.assertEqual(
+                        racer.returncode, 0, f"racer saw inconsistent lock: rc={racer.returncode} err={err}"
+                    )
+                    self.assertGreater(int(out.strip() or "0"), 0)
+                finally:
+                    if racer.poll() is None:
+                        racer.kill()
+                        racer.wait(timeout=10)
+
+                # Verify sweep outcomes for stale, noted, and held locks.
+                self.assertGreaterEqual(removed_total, 1)
+                self.assertFalse(stale_lock.exists(), "unreferenced unlocked lock should have been removed")
+                self.assertTrue(noted_lock.exists(), "lock named by a current note must stay")
+                self.assertTrue(held_lock.exists(), "lock actively held by another process must stay")
+                self.assertIsNone(
+                    claude_resume.SessionLease.try_acquire(state_dir, held_id),
+                    "held lock must still exclude another acquirer after sweep",
+                )
+            finally:
+                held_release.write_text("go", encoding="utf-8")
+                holder.wait(timeout=10)
+
+    def test_try_acquire_recovers_when_sweeper_unlinks_between_open_and_flock(self) -> None:
+        sid = "66666666-6666-4666-8666-666666666666"
+        with scratch_folder("resume-sweep-race-") as state_dir:
+            initial = claude_resume.SessionLease.try_acquire(state_dir, sid)
+            assert initial is not None
+            initial.release()
+            real_flock = fcntl.flock
+            swept = [False]
+
+            ep_dir = str(ROOT / "endpoint")
+            core_dir = str(ROOT / "endpoint" / "core")
+
+            def flock_with_interleaved_sweep(fd: int, op: int) -> None:
+                if not swept[0]:
+                    swept[0] = True
+                    # Simulate a second endpoint process sweeping the lock right after open() and before flock().
+                    sweep_cmd = (
+                        f"import sys; sys.path[:0] = [{ep_dir!r}, {core_dir!r}]; "
+                        "from pathlib import Path; import claude_resume; "
+                        f"print(claude_resume.sweep_stale_locks(Path({str(state_dir)!r})))"
+                    )
+                    res = subprocess.run(  # nosec B603
+                        [sys.executable, "-c", sweep_cmd], capture_output=True, text=True, check=True
+                    )
+                    self.assertEqual(res.stdout.strip(), "1")
+                real_flock(fd, op)
+
+            with mock.patch.object(fcntl, "flock", side_effect=flock_with_interleaved_sweep):
+                lease = claude_resume.SessionLease.try_acquire(state_dir, sid)
+            self.assertTrue(swept[0])
+            self.assertIsNotNone(lease)
+            assert lease is not None
+            try:
+                self.assertTrue(lease.path.exists())
+                self.assertEqual(os.fstat(lease.fd).st_ino, os.lstat(lease.path).st_ino)
+                # Another OS process sees the live lock as BUSY, proving no split-brain on an unlinked inode.
+                probe = (
+                    f"import sys; sys.path[:0] = [{str(ROOT / 'endpoint')!r}, {str(ROOT / 'endpoint' / 'core')!r}]; "
+                    "from pathlib import Path; import claude_resume; "
+                    f"lease = claude_resume.SessionLease.try_acquire(Path({str(state_dir)!r}), {sid!r}); "
+                    "print('TAKEN' if lease else 'BUSY'); "
+                    "lease.release() if lease else None"
+                )
+                out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)  # nosec B603
+                self.assertEqual(out.stdout.strip(), "BUSY")
+            finally:
+                lease.release()
+
+    def test_native_env_forwards_delegated_marker_so_worker_refuses_persistence(self) -> None:
+        with scratch_folder("resume-worker-del-") as root:
+            fake_claude = root / "claude"
+            fake_claude.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_claude.chmod(0o755)
+            launch: dict[str, Any] = {"exe": fake_claude, "env": {}, "fixture_home": root / "claude-home"}
+            clean_env = {k: v for k, v in os.environ.items() if k != "PI_DELEGATED_RUN"}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                non_delegated = claude_connector.native_env(launch, True, tool_wait=10)
+                self.assertNotIn("PI_DELEGATED_RUN", non_delegated)
+                delegated_env = claude_connector.native_env(launch, True, tool_wait=10, delegated=True)
+                self.assertEqual(delegated_env.get("PI_DELEGATED_RUN"), "1")
+            with mock.patch.dict(os.environ, {**clean_env, "PI_DELEGATED_RUN": "1"}, clear=True):
+                inherited = claude_connector.native_env(launch, True, tool_wait=10)
+                self.assertEqual(inherited.get("PI_DELEGATED_RUN"), "1")
+
+            # Real worker process check: native_env(..., delegated=True) causes claude_sdk_worker.mjs to refuse
+            # persistSession: true with a delegated-run error and exit code 2.
+            node = claude_connector.check_worker()
+            start_line = json.dumps(
+                {
+                    "type": "start",
+                    "options": {
+                        "pathToClaudeCodeExecutable": str(fake_claude),
+                        "tools": [],
+                        "permissionMode": "dontAsk",
+                        "persistSession": True,
+                        "sessionId": CLAUDE_ID,
+                        "settingSources": [],
+                        "strictMcpConfig": True,
+                        "cwd": str(root),
+                    },
+                }
+            )
+            run = subprocess.run(  # nosec B603
+                [str(node), str(claude_connector.WORKER)],
+                input=start_line + "\n",
+                env=delegated_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(run.returncode, 2, f"stdout={run.stdout!r} stderr={run.stderr!r}")
+            events = [json.loads(line) for line in run.stdout.splitlines() if line.strip()]
+            errors = [e for e in events if e.get("type") == "worker" and e.get("event") == "error"]
+            self.assertEqual(len(errors), 1, events)
+            self.assertIn("delegated", str(errors[0].get("reason", "")))
 
 
 RESUME_MODEL = "claude-haiku-5-5"
@@ -1255,6 +1550,55 @@ class ClaudeSessionResumeTest(unittest.TestCase):
             self.assertEqual(starts[-1].get("resume"), note1["claude_session_id"])
             self.assertEqual(starts[-1].get("resumeSessionAt"), TURN1_UUID)
             self.assertLess(cancel_elapsed, 4.5)
+
+    def test_lone_surrogate_succeeds_with_resume_off_and_on(self) -> None:
+        surrogate_tools = [
+            {
+                "name": "read",
+                "description": "Read a file \ud800",
+                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+            }
+        ]
+        surrogate_system = "System prompt with lone surrogate \ud800"
+        with ResumeHarness(resume_enabled=False) as h:
+            r_off = h.send([core_user("TURN-OFF")], generation=1, system=surrogate_system, tools=surrogate_tools)
+            self.assertEqual(r_off.status, 200)
+            self.assertIsNone(r_off.error)
+            self.assertEqual(r_off.text, "FRESH:TURN-OFF")
+
+        with ResumeHarness(resume_enabled=True) as h:
+            r1 = h.send([core_user("TURN-1")], generation=1, system=surrogate_system, tools=surrogate_tools)
+            self.assertEqual(r1.status, 200)
+            self.assertIsNone(r1.error)
+            note1 = claude_resume.read_resume_note(h.state, "conv-1")
+            self.assertIsNotNone(note1)
+            h.start_endpoint()
+            r2 = h.send(
+                [core_user("TURN-1"), _assistant(r1.text), core_user("TURN-2")],
+                generation=2,
+                system=surrogate_system,
+                tools=surrogate_tools,
+            )
+            self.assertEqual(r2.status, 200)
+            self.assertIsNone(r2.error)
+            self.assertEqual(r2.text, "RESUMED:TURN-2")
+
+    def test_endpoint_startup_sweeps_stale_lock_files(self) -> None:
+        stale_id = "55555555-5555-4555-8555-555555555555"
+        with ResumeHarness(resume_enabled=True) as h:
+            r1 = h.send([core_user("TURN-1")], generation=1)
+            self.assertEqual(r1.status, 200)
+            note1 = claude_resume.read_resume_note(h.state, "conv-1")
+            assert note1 is not None
+            noted_lock = claude_resume.resume_dir(h.state) / f"claude-{note1['claude_session_id']}.lock"
+            stale_lock = claude_resume.resume_dir(h.state) / f"claude-{stale_id}.lock"
+            stale_lock.write_text("", encoding="utf-8")
+            self.assertTrue(stale_lock.exists())
+            self.assertTrue(noted_lock.exists())
+            # Restarting the endpoint sweeps the unreferenced stale lock and keeps the noted lock.
+            h.start_endpoint()
+            self.assertFalse(stale_lock.exists(), "stale lock file should be removed at endpoint startup")
+            self.assertTrue(noted_lock.exists(), "lock file named by current note must remain")
 
 
 if __name__ == "__main__":
