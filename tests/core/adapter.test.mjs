@@ -10,6 +10,7 @@ import { Session } from "node:inspector/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { local } from "../../extensions/local-request.ts";
 import { tempDir } from "./temp-dir.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -408,10 +409,39 @@ async function waitUntil(check, signal) {
   }
 }
 
-const cancelRequests = () => seen.filter((r) => r.path === "/v1/conversation/cancel");
+/** The body of each cancel, noted when the extension sends it and not when it arrives, so a slow computer hides none.
+ * @type {any[]} */
+const cancelsSent = [];
+/** The cancels whose answer has not come yet. @type {Set<Promise<unknown>>} */
+const cancelsOpen = new Set();
+const sendLocal = local.fetch;
+local.fetch = (url, options) => {
+  const answer = sendLocal(url, options);
+  if (url.endsWith("/v1/conversation/cancel")) {
+    cancelsSent.push(JSON.parse(options?.body ?? "null"));
+    /** @type {Promise<unknown>} */
+    const done = answer
+      .then(
+        () => {},
+        () => {},
+      )
+      .finally(() => cancelsOpen.delete(done));
+    cancelsOpen.add(done);
+  }
+  return answer;
+};
+
+/** Wait until every cancel has its answer, and what the extension does with an answer has run. A cancel that follows
+ * from another one is waited for too. */
+async function cancelsAnswered() {
+  do {
+    await Promise.all(cancelsOpen);
+    await new Promise((resolve) => setImmediate(resolve));
+  } while (cancelsOpen.size > 0);
+}
 
 test("an abort between endpoint readiness and the model request still cancels the conversation on the bridge", async (t) => {
-  const beforeCancels = cancelRequests().length;
+  const beforeCancels = cancelsSent.length;
   const controller = new AbortController();
   const events = await drain(
     provider.streamSimple(model, context("BETWEEN-STEPS"), {
@@ -424,13 +454,13 @@ test("an abort between endpoint readiness and the model request still cancels th
     }),
   );
   assert.ok(events.some((e) => e.type === "error"));
-  await waitUntil(() => cancelRequests().length > beforeCancels, t.signal);
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(cancelRequests().length, beforeCancels + 1);
-  const cancel = cancelRequests().at(-1);
-  assert.equal(cancel?.body?.conversation, "conversation-1");
-  assert.equal(cancel?.body?.reason, "abort");
-  assert.equal(typeof cancel?.body?.generation, "number");
+  await waitUntil(() => cancelsSent.length > beforeCancels, t.signal);
+  await cancelsAnswered();
+  assert.equal(cancelsSent.length, beforeCancels + 1);
+  const cancel = cancelsSent.at(-1);
+  assert.equal(cancel?.conversation, "conversation-1");
+  assert.equal(cancel?.reason, "abort");
+  assert.equal(typeof cancel?.generation, "number");
 });
 
 const inspector = new Session();
@@ -542,7 +572,7 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
   {
     const controller = new AbortController();
     const before = getEventListeners(controller.signal, "abort").length;
-    const beforeCancels = cancelRequests().length;
+    const beforeCancels = cancelsSent.length;
     const { ref, control, stream } = startTracked("HOLD-CLEANUP-ABORT", {
       sessionId: "conversation-1",
       signal: controller.signal,
@@ -559,15 +589,15 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
     );
     controller.abort();
     await finished;
-    await waitUntil(() => cancelRequests().length > beforeCancels, t.signal);
-    await new Promise((r) => setTimeout(r, 50));
-    assert.equal(cancelRequests().length, beforeCancels + 1, "abort during a request must send one cancel");
+    await waitUntil(() => cancelsSent.length > beforeCancels, t.signal);
+    await cancelsAnswered();
+    assert.equal(cancelsSent.length, beforeCancels + 1, "abort during a request must send one cancel");
     assert.equal(getEventListeners(controller.signal, "abort").length, before, "aborted request leaked listeners");
     assert.equal(await collectContext(ref, control, t.signal), true, "aborted request retained context");
     handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
-    await new Promise((r) => setTimeout(r, 50));
+    await cancelsAnswered();
     assert.equal(
-      cancelRequests().length,
+      cancelsSent.length,
       beforeCancels + 1,
       "aborted settlement after an in-flight abort must not send a second cancel",
     );
@@ -595,20 +625,20 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
 test("an aborted agent settlement after a completed turn cancels the held conversation once", async (t) => {
   await drain(provider.streamSimple(model, context("HELD-TOOL-TURN"), { sessionId: "conversation-1" }));
   const generation = Number(lastMessage()?.headers["x-pi-generation"]);
-  const beforeCancels = cancelRequests().length;
+  const beforeCancels = cancelsSent.length;
   assert.equal(typeof handlers.agent_settled, "function", "agent_settled handler must be registered");
   handlers.agent_settled({ type: "agent_settled", aborted: false }, ctx);
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(cancelRequests().length, beforeCancels);
+  await cancelsAnswered();
+  assert.equal(cancelsSent.length, beforeCancels);
   handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
-  await waitUntil(() => cancelRequests().length > beforeCancels, t.signal);
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(cancelRequests().length, beforeCancels + 1, "aborted settlement must send one cancel");
-  const cancel = cancelRequests().at(-1);
-  assert.deepEqual(cancel?.body, { conversation: "conversation-1", generation, reason: "abort" });
+  await waitUntil(() => cancelsSent.length > beforeCancels, t.signal);
+  await cancelsAnswered();
+  assert.equal(cancelsSent.length, beforeCancels + 1, "aborted settlement must send one cancel");
+  const cancel = cancelsSent.at(-1);
+  assert.deepEqual(cancel, { conversation: "conversation-1", generation, reason: "abort" });
   handlers.agent_settled({ type: "agent_settled", aborted: true }, ctx);
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(cancelRequests().length, beforeCancels + 1, "repeated aborted settlement must not cancel again");
+  await cancelsAnswered();
+  assert.equal(cancelsSent.length, beforeCancels + 1, "repeated aborted settlement must not cancel again");
 });
 
 test.after(() => {
