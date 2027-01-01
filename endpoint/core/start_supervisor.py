@@ -21,6 +21,7 @@ start lock and revokes the attempt before unloading the job, even when bootstrap
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import json
 import os
@@ -42,6 +43,8 @@ import process_table  # noqa: E402
 ROW_FIELDS = 3
 PS_ATTEMPTS = 3
 LAUNCHD_NOT_FOUND = 113
+# macOS's <spawn.h>: replace the calling process instead of starting another one.
+POSIX_SPAWN_SETEXEC = 0x0040
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 interrupted = False
 
@@ -310,6 +313,30 @@ def end_group(pid: int, ready: int) -> None:
     os.waitpid(pid, 0)
 
 
+def exec_disclaimed(argv: list[str]) -> None:
+    """Replace this process with `argv` as its own responsible process. Returns only by raising, when macOS cannot.
+
+    macOS names one process as responsible for each program, by default the one that started Pi. The endpoint serves
+    other sessions too, so neither it nor what it starts may count as a part of that program."""
+    system = ctypes.CDLL(None)
+    disclaim = system.responsibility_spawnattrs_setdisclaim
+    attributes = ctypes.c_void_p()
+    environment = [name + b"=" + value for name, value in os.environb.items()]
+    failed = system.posix_spawnattr_init(ctypes.byref(attributes))
+    failed = failed or system.posix_spawnattr_setflags(ctypes.byref(attributes), ctypes.c_short(POSIX_SPAWN_SETEXEC))
+    failed = failed or disclaim(ctypes.byref(attributes), 1)
+    if not failed:
+        failed = system.posix_spawnp(
+            None,
+            os.fsencode(argv[0]),
+            None,
+            ctypes.byref(attributes),
+            (ctypes.c_char_p * (len(argv) + 1))(*map(os.fsencode, argv), None),
+            (ctypes.c_char_p * (len(environment) + 1))(*environment, None),
+        )
+    raise OSError(failed, os.strerror(failed))
+
+
 def launch(argv: list[str]) -> tuple[int, int]:
     """Fork the endpoint command in a new session. Returns its process id and the read end of its group pipe."""
     ready, writer = os.pipe()
@@ -324,6 +351,11 @@ def launch(argv: list[str]) -> tuple[int, int]:
             os.dup2(null, 0)
             os.close(null)
             os.dup2(2, 1)
+            if sys.platform == "darwin":
+                try:
+                    exec_disclaimed(argv)
+                except (AttributeError, OSError) as error:
+                    os.write(2, f"the endpoint counts as a part of the program that started it: {error}\n".encode())
             os.execvp(argv[0], argv)  # noqa: S606  # nosec B606
         except BaseException as error:
             os.write(2, f"Python {argv[0]} could not run: {error}\n".encode(errors="replace"))

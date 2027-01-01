@@ -185,6 +185,46 @@ test("the endpoint is handed only the absolute entries of PATH", () => {
   for (const PATH of ["./node_modules/.bin", ":", "", undefined]) assert.equal(handed(PATH), "/usr/bin:/bin");
 });
 
+test("a relative temporary folder is the one in the folder this session is opened in", () => {
+  // The endpoint starts in another folder.
+  assert.equal(endpoint.endpointEnvironment({ TMPDIR: "./tmp" }).TMPDIR, join(process.cwd(), "tmp"));
+  assert.equal(endpoint.endpointEnvironment({ TMPDIR: "/elsewhere/" }).TMPDIR, "/elsewhere/");
+  assert.ok(!("TMPDIR" in endpoint.endpointEnvironment({})));
+});
+
+test("an endpoint started with its own folders in a delegated run keeps what it is given", () => {
+  const ofRun = tempDir("bridge-run-");
+  const home = tempDir("bridge-home-");
+  const given = {
+    HOME: home,
+    PATH: "/usr/bin",
+    TMPDIR: join(ofRun, "tmp", "mine"),
+    PI_CODING_AGENT_DIR: join(ofRun, "tmp", "mine", "pi"),
+    PI_DELEGATED_RUN: "1",
+    PI_DELEGATED_RUN_OWN_FOLDERS: `${join(ofRun, "state")}:${join(ofRun, "tmp")}`,
+    PI_DELEGATED_REAL_PI_FOLDER: join(home, "real"),
+    OTHER: "kept",
+  };
+  // Its state folder goes with the run, so no other session can use it.
+  const own = endpoint.startEnvironment({ ...given, [`${ENV}_STATE_DIR`]: join(ofRun, "tmp", "mine", "state") });
+  assert.equal(own.TMPDIR, given.TMPDIR);
+  assert.equal(own.PI_CODING_AGENT_DIR, given.PI_CODING_AGENT_DIR);
+  assert.equal(own.OTHER, "kept");
+  // A shared one keeps a folder that somebody chose outside the run.
+  const chosen = { TMPDIR: join(home, "tmp"), PI_CODING_AGENT_DIR: join(home, "pi") };
+  const shared = endpoint.startEnvironment({ ...given, ...chosen, [`${ENV}_STATE_DIR`]: join(home, "state") });
+  assert.equal(shared.TMPDIR, chosen.TMPDIR);
+  assert.equal(shared.PI_CODING_AGENT_DIR, chosen.PI_CODING_AGENT_DIR);
+  assert.equal(shared.OTHER, undefined);
+  assert.equal(shared.PI_DELEGATED_RUN, undefined);
+});
+
+test("an endpoint that an ordinary session starts gets all of its variables, but Python's", () => {
+  const given = { HOME: "/elsewhere/home", PATH: "/usr/bin", TMPDIR: "/elsewhere", OTHER: "kept", PYTHONPATH: "lib" };
+  assert.deepEqual(endpoint.startEnvironment(given), endpoint.endpointEnvironment(given));
+  assert.equal(endpoint.startEnvironment(given).OTHER, "kept");
+});
+
 test("setup starts no program from the folder it is started in", () => {
   const opened = tempDir("bridge-opened-");
   const ran = join(tempDir("bridge-ran-"), "ran");

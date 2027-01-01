@@ -6,8 +6,8 @@
 // each call and answers the model-list refresh; a stand-in CLI stands in for the real one, which nothing here runs.
 // Each case has its own port and state folder. Shared core.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { homedir } from "node:os";
@@ -42,7 +42,7 @@ const savedList = JSON.stringify({
 });
 const realPython = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
 // The endpoint's Python: each call is recorded; "models --refresh" saves a model list as the CLI's answer would, and
-// everything else (serve) runs in the real Python.
+// everything else (serve) runs in the real Python. The variables of a serve are written to `served-<port>`.
 const python = join(home, "python");
 writeFileSync(
   python,
@@ -53,6 +53,7 @@ if [ "$2" = models ]; then
   printf '%s' '${savedList}' > "${catalog}"
   exit 0
 fi
+[ "$2" = serve ] && /usr/bin/env > "${home}/served-$4"
 exec "${realPython}" "$@"
 `,
   { mode: 0o755 },
@@ -101,13 +102,15 @@ function startCommandEnv(extra = {}) {
 }
 
 /**
- * Runs the start command as a person or another program would.
+ * Runs the start command as a person or another program would, in the folder `cwd`.
  * @param {Record<string, string>} extra
+ * @param {string} cwd
  * @returns {Promise<{ status: number | null, stdout: string, stderr: string, pid: number | undefined }>}
  */
-function startCommand(extra = {}) {
+function startCommand(extra = {}, cwd = home) {
   return new Promise((resolve) => {
     const child = spawn(join(root, "script", "setup"), ["--start-endpoint"], {
+      cwd,
       env: startCommandEnv(extra),
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -126,14 +129,23 @@ function startCommand(extra = {}) {
 /** How many times the stand-in Python was asked for `command` (serve, models). @param {string} command */
 const count = (command) =>
   (existsSync(calls) ? readFileSync(calls, "utf8").split("\n") : []).filter((line) => line === command).length;
+/** The variables that the endpoint on `port` started with. `PWD` is the folder it started in. @param {number} port */
+const servedWith = (port) =>
+  Object.fromEntries(
+    readFileSync(join(home, `served-${port}`), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+  );
 /** The parent of process `pid`, or null when it is not running. @param {number} pid */
 const parentOf = (pid) => parentPid(pid);
 
 // The endpoint a test started outlives the command that started it. Stop it, and every process in its group, and wait
 // until none runs, before the file's folders are removed.
+const portOfRun = await freePort();
 beforeFolderRemoval(async () => {
-  for (const pid of listMatchingPids(`serve --port ${port} `)) {
-    await stopProcess(pid, "the endpoint");
+  for (const each of [port, portOfRun]) {
+    for (const pid of listMatchingPids(`serve --port ${each} `)) await stopProcess(pid, "the endpoint");
   }
 });
 
@@ -146,6 +158,11 @@ test("with none running, it starts the real endpoint, saves a model list, and th
   assert.ok(run.stdout.includes(String(port)), run.stdout);
   const status = /** @type {any} */ (await (await local.fetch(`http://127.0.0.1:${port}/status`)).json());
   assert.equal(status.package, CONFIG.package);
+  assert.equal(
+    servedWith(port).PWD,
+    realpathSync(root),
+    "it holds the package's folder, not the one it was started from",
+  );
   // The command has exited. Wait until the system has handed the endpoint to a new parent, the moment an endpoint
   // that followed its starter would stop, then ask it again: the same process answers.
   for (let parent = parentOf(status.pid); parent === run.pid; parent = parentOf(status.pid)) {
@@ -180,6 +197,76 @@ test("when it cannot start one, it exits non-zero with the reason", async (t) =>
   assert.notEqual(run.status, 0);
   assert.match(run.stderr, new RegExp(`port ${busy} is in use`));
   assert.equal(count("serve"), 1, "nothing started");
+});
+
+test("started in a delegated run, it holds nothing of the run, and the next session uses the same endpoint", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const before = count("serve");
+  const ofRun = tempDir("bridge-run-");
+  const folders = { state: join(ofRun, "state"), temporary: join(ofRun, "tmp") };
+  const piOfRun = join(folders.state, "pi");
+  mkdirSync(join(piOfRun, "bin"), { recursive: true });
+  mkdirSync(folders.temporary);
+  const ownState = join(home, "shared-state");
+  mkdirSync(join(ownState, "catalog"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(ownState, "catalog", `${CONFIG.provider}.json`), savedList);
+  const shared = { [`${ENV}_PORT`]: String(portOfRun), [`${ENV}_STATE_DIR`]: ownState };
+  const run = await startCommand(
+    {
+      ...shared,
+      PI_DELEGATED_RUN: "1",
+      PI_DELEGATED_RUN_ID: "one",
+      PI_DELEGATED_RUN_OWN_FOLDERS: `${folders.state}:${folders.temporary}`,
+      PI_DELEGATED_REAL_PI_FOLDER: join(home, "agent"),
+      PI_CODING_AGENT_DIR: piOfRun,
+      TMPDIR: folders.temporary,
+      PATH: `${join(piOfRun, "bin")}:${join(home, "bin")}:${process.env.PATH}`,
+      [`${ENV}_CATALOG_DIR`]: join(folders.temporary, "catalog"),
+      ONLY_FOR_THE_RUN: "1",
+    },
+    ofRun,
+  );
+  assert.equal(run.status, 0, run.stderr);
+  const url = `http://127.0.0.1:${portOfRun}/status`;
+  const status = /** @type {any} */ (await (await local.fetch(url)).json());
+  const served = servedWith(portOfRun);
+  assert.deepEqual(
+    Object.entries(served).filter(([, value]) => value.includes(ofRun)),
+    [],
+    "no variable names a folder of the run",
+  );
+  // What the shell of the stand-in Python, macOS and its python3 add by themselves.
+  const added = [
+    "_",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "__CF_USER_TEXT_ENCODING",
+    "CPATH",
+    "LIBRARY_PATH",
+    "MANPATH",
+    "SDKROOT",
+  ];
+  const names = Object.keys(served).filter((name) => !added.includes(name));
+  const kept = ["HOME", "LANG", "LOGNAME", "PATH", "PI_CODING_AGENT_DIR", "PYTHONDONTWRITEBYTECODE", "SHELL", "TMPDIR"];
+  kept.push("USER", "XDG_STATE_HOME");
+  assert.deepEqual(
+    names.filter((name) => !name.startsWith(`${ENV}_`) && !kept.includes(name)),
+    [],
+    "it keeps only what an endpoint uses",
+  );
+  assert.equal(served.PI_CODING_AGENT_DIR, join(home, "agent"));
+  assert.equal(served.TMPDIR, execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" }).trim());
+  assert.ok(served.PATH.startsWith(`${join(home, "bin")}:`), served.PATH);
+  // The run ends, and its folders go with it.
+  rmSync(ofRun, { recursive: true });
+  const next = await startCommand(shared);
+  assert.equal(next.status, 0, next.stderr);
+  assert.match(next.stdout, /already/);
+  assert.equal(count("serve"), before + 1, "one endpoint for both");
+  const again = /** @type {any} */ (await (await local.fetch(url)).json());
+  assert.equal(again.pid, status.pid);
 });
 
 test("startCommand isolates LAUNCH_AGENTS_DIR from the host LaunchAgents folder", () => {

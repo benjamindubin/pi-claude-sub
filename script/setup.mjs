@@ -2620,13 +2620,7 @@ function serviceContents() {
   const exitTimeout = serviceExitTimeout(readObject(settingsPath()));
   if (exitTimeout === null) throw new Error(invalidServiceExitTimeout());
   const environment = Object.fromEntries(
-    Object.entries(endpointEnvironment()).filter(
-      ([key, value]) =>
-        value !== undefined &&
-        (key.startsWith(`${ENV}_`) ||
-          ["HOME", "PATH", "LANG", "TMPDIR", "PI_CODING_AGENT_DIR", "PYTHONDONTWRITEBYTECODE"].includes(key) ||
-          (key === "XDG_STATE_HOME" && isAbsolute(value))),
-    ),
+    Object.entries(endpointEnvironment()).filter(([key, value]) => shared.keepsVariable(key, value)),
   );
   const log = join(stateDir(), "endpoint.log");
   const job = {

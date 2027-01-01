@@ -105,8 +105,8 @@ export function endpointEnvironment(
     ...Object.fromEntries(kept),
     PYTHONDONTWRITEBYTECODE: "1",
     [`${ENV}_STATE_DIR`]: stateFolder(environment),
-    // The endpoint starts in the folder that Pi is opened in, and hands this on to every program it starts, also to
-    // setup after an update. An empty PATH would name that folder again.
+    // The endpoint hands this on to every program it starts, also to setup after an update. An empty PATH would name the
+    // folder such a program starts in.
     PATH: absolutePath(environment.PATH),
   };
   for (const name of ["CATALOG_DIR", ...(CONFIG.endpointPathSettings ?? [])]) {
@@ -126,8 +126,60 @@ export function endpointEnvironment(
       .join(delimiter);
   }
   if (environment.PI_CODING_AGENT_DIR) decided.PI_CODING_AGENT_DIR = agentFolder(environment);
+  // The endpoint starts in the package's folder, so a relative path would name another one there.
+  if (environment.TMPDIR && !isAbsolute(environment.TMPDIR)) decided.TMPDIR = resolve(environment.TMPDIR);
   return decided;
 }
+
+/** The variables that an endpoint keeps when launchd or a delegated run starts it, beside this package's own. */
+const KEPT_VARIABLES = ["HOME", "PATH", "LANG", "TMPDIR", "PI_CODING_AGENT_DIR", "PYTHONDONTWRITEBYTECODE"];
+
+/** Whether an endpoint that launchd or a delegated run starts keeps this variable. */
+export function keepsVariable(name: string, value: string | undefined): value is string {
+  if (value === undefined) return false;
+  return (
+    name.startsWith(`${ENV}_`) || KEPT_VARIABLES.includes(name) || (name === "XDG_STATE_HOME" && isAbsolute(value))
+  );
+}
+
+/**
+ * The environment an endpoint starts with. An ordinary session's is `endpointEnvironment`. In a delegated run, only
+ * setup starts one (`notOwner`), and other sessions use it after the run. So it keeps the variables of `keepsVariable`
+ * and the account's name and shell, which launchd gives its own jobs, and no folder that the launcher removes with the
+ * run: it gets the user's own temporary folder and Pi folder instead. A run can also start an endpoint with a state
+ * folder of its own in those folders. No other session uses that one, so it keeps what it is given.
+ */
+export function startEnvironment(
+  environment: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  const decided = endpointEnvironment(environment);
+  if (environment[DELEGATED_VARIABLE] !== "1") return decided;
+  const folders = (environment.PI_DELEGATED_RUN_OWN_FOLDERS ?? "").split(delimiter).filter(isAbsolute).map(realPath);
+  const ofTheRun = (path: string | undefined): boolean => {
+    if (!path || !isAbsolute(path)) return false;
+    const real = realPath(path);
+    return folders.some((folder) => real === folder || real.startsWith(`${folder}/`));
+  };
+  if (ofTheRun(decided[`${ENV}_STATE_DIR`])) return decided;
+  const kept: Record<string, string | undefined> = Object.fromEntries(
+    Object.entries(decided).filter(
+      ([name, value]) =>
+        (keepsVariable(name, value) || ["USER", "LOGNAME", "SHELL"].includes(name)) && !ofTheRun(value),
+    ),
+  );
+  const path = decided.PATH?.split(delimiter).filter((entry) => !ofTheRun(entry));
+  kept.PATH = absolutePath(path?.join(delimiter));
+  if (ofTheRun(decided.TMPDIR)) kept.TMPDIR = userTemporaryFolder();
+  if (ofTheRun(decided.PI_CODING_AGENT_DIR)) kept.PI_CODING_AGENT_DIR = environment.PI_DELEGATED_REAL_PI_FOLDER;
+  return kept;
+}
+
+/** The temporary folder that macOS keeps for this user, or undefined when it names none. */
+function userTemporaryFolder(): string | undefined {
+  const asked = spawnSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" });
+  return asked.status === 0 ? asked.stdout.trim() || undefined : undefined;
+}
+
 export const ENDPOINT = join(ROOT, "endpoint", "endpoint.py");
 export const SERVICE_LABEL = `${PACKAGE}.endpoint`;
 export const GUI_START_LABEL = `${SERVICE_LABEL}.gui.${PORT}`;
@@ -238,9 +290,11 @@ export const launchctl = () => env("LAUNCHCTL") ?? "/bin/launchctl";
 const SYSTEM_PYTHON = "/usr/bin/python3";
 const systemPython = existsSync(SYSTEM_PYTHON) ? SYSTEM_PYTHON : (programOnPath("python3") ?? SYSTEM_PYTHON);
 
-/** macOS's own python3 runs the endpoint, so removing another Python leaves the bridge working. */
+/** macOS's own python3 runs the endpoint, so removing another Python leaves the bridge working. A path in
+ * `<ENV>_PYTHON` means that path from the folder this session is opened in, and the endpoint starts in another one. */
 export function python(): string {
-  return env("PYTHON") || systemPython;
+  const named = env("PYTHON");
+  return named?.includes("/") ? resolve(named) : (named ?? systemPython);
 }
 
 // ── Who may own the endpoint ─────────────────────────────────────────────────────────────────────────────────
@@ -1043,15 +1097,8 @@ function guiMessage(key: string, domain: string, detail = ""): Error {
  * exactly this job if the start fails before handoff. Neither process acts on another start’s label. */
 async function guiJobPlist(args: string[], label: string, deadline: number): Promise<string> {
   const envVars: Record<string, string> = {};
-  for (const [key, value] of Object.entries(endpointEnvironment())) {
-    if (
-      value !== undefined &&
-      (key.startsWith(`${ENV}_`) ||
-        ["HOME", "PATH", "LANG", "TMPDIR", "PI_CODING_AGENT_DIR", "PYTHONDONTWRITEBYTECODE"].includes(key) ||
-        (key === "XDG_STATE_HOME" && isAbsolute(value)))
-    ) {
-      envVars[key] = value;
-    }
+  for (const [key, value] of Object.entries(startEnvironment())) {
+    if (keepsVariable(key, value)) envVars[key] = value;
   }
   if (!envVars.HOME) envVars.HOME = homedir();
   const logPath = join(STATE_DIR, "endpoint.log");
@@ -1401,8 +1448,11 @@ async function attemptStart(
     try {
       child = spawn(systemPython, ["-B", "-u", START_SUPERVISOR, ...parameters], {
         detached: true,
+        // As launchd starts it. The folder this session is opened in can be private to the session, or gone before the
+        // endpoint is.
+        cwd: realPath(ROOT),
         stdio: ["pipe", "pipe", out],
-        env: endpointEnvironment(),
+        env: startEnvironment(),
       });
     } finally {
       closeSync(out);

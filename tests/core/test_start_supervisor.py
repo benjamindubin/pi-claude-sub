@@ -50,11 +50,16 @@ class SupervisorTest(unittest.TestCase):
         self.log = (self.home / "log").open("w+")
         self.addCleanup(self.log.close)
 
-    def start(self, script: str) -> subprocess.Popen[str]:
+    def start(self, script: str, before: str = "") -> subprocess.Popen[str]:
+        """Start the supervisor of a program with this script. `before` is Python that runs first in the supervisor."""
         target = self.home / "target.py"
         target.write_text(script)
+        supervisor = [str(SUPERVISOR)]
+        if before:
+            rest = "import runpy, sys\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n"
+            supervisor = ["-c", f"{before}\n{rest}", str(SUPERVISOR)]
         proc = subprocess.Popen(
-            [sys.executable, "-B", "-u", str(SUPERVISOR), sys.executable, "-B", str(target)],
+            [sys.executable, "-B", "-u", *supervisor, sys.executable, "-B", str(target)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=self.log,
@@ -174,6 +179,45 @@ class SupervisorTest(unittest.TestCase):
         finally:
             os.write(gate_fd, b"x")
         wait_for(lambda: row(leader) is None or (row(leader) or (0, 0, ""))[2].startswith("Z"))
+
+    def responsible(self, before: str = "") -> tuple[int, int]:
+        """Start a program that asks macOS which process is responsible for it. Returns its id and the answer."""
+        said = self.home / "said"
+        proc = self.start(
+            "import ctypes, os, signal\n"
+            "answer = ctypes.CDLL(None).responsibility_get_pid_responsible_for_pid(os.getpid())\n"
+            f"open({str(said) + '.new'!r}, 'w').write(str(answer))\nos.rename({str(said) + '.new'!r}, {str(said)!r})\n"
+            "signal.pause()\n",
+            before,
+        )
+        leader = int(self.command(proc, "start")["pid"])
+        wait_for(said.exists)
+        return leader, int(said.read_text())
+
+    @unittest.skipUnless(sys.platform == "darwin", "only macOS names a responsible process")
+    def test_the_endpoint_is_its_own_responsible_process(self) -> None:
+        leader, answer = self.responsible()
+        self.assertEqual(answer, leader)
+        self.assertEqual((self.home / "log").read_text(), "")
+
+    @unittest.skipUnless(sys.platform == "darwin", "only macOS names a responsible process")
+    def test_the_endpoint_starts_and_says_so_when_macos_cannot_make_it_its_own_responsible_process(self) -> None:
+        # Both calls are not part of Apple's documented interface, so a later macOS can lack them or refuse them.
+        lacking = "import ctypes\nctypes.CDLL = lambda _name: object()"
+        refusing = (
+            "import ctypes\nsystem = ctypes.CDLL(None)\n"
+            "class Refuses:\n"
+            "    def __getattr__(self, name):\n"
+            "        return (lambda *_: 1) if 'disclaim' in name else getattr(system, name)\n"
+            "ctypes.CDLL = lambda _name: Refuses()"
+        )
+        for number, before in enumerate((lacking, refusing), 1):
+            with self.subTest(before):
+                (self.home / "said").unlink(missing_ok=True)
+                leader, answer = self.responsible(before)
+                self.assertNotEqual(answer, leader)
+                log = (self.home / "log").read_text()
+                self.assertEqual(log.count("counts as a part of the program that started it"), number, log)
 
     def test_group_signals_precede_reaping_and_zombie_only_needs_no_group_signal(self) -> None:
         spec = importlib.util.spec_from_file_location("start_supervisor", SUPERVISOR)

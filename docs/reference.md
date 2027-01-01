@@ -347,9 +347,23 @@ no pi-claude-sub endpoint is running for this delegated run, and a delegated run
 
 A Pi with an unwritable state folder gets an error naming that folder and the system's code, such as `EACCES`. If the endpoint writes another state folder, the error names the port setting. Both kinds of Pi wait up to 15 seconds for a listener that has not answered yet. A launcher can [fetch and copy the saved model list](for-package-authors.md#model-lists-for-delegated-runs) without access to the state folder.
 
+### What the endpoint keeps of its start
+
+Every session uses the same endpoint, and it can outlive the one that started it. So it starts in the package's folder, not in the folder Pi is opened in. A relative path in `PI_CLAUDE_SUB_PYTHON` or `TMPDIR` still means the folder where you ran Pi or setup.
+
+On macOS, the endpoint is its own responsible process. macOS otherwise counts a program as a part of the program that started it. When macOS cannot separate them, the endpoint starts anyway and writes this line to `endpoint.log`, with the reason:
+
+```text
+the endpoint counts as a part of the program that started it: <reason>
+```
+
+A Pi in a delegated run never starts an endpoint, but `script/setup` can start one there. That endpoint keeps only these variables: `HOME`, `PATH`, `LANG`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `PYTHONDONTWRITEBYTECODE`, `PI_CODING_AGENT_DIR`, an absolute `XDG_STATE_HOME`, and those that start with `PI_CLAUDE_SUB_`.
+
+A launcher can name the folders that it removes after the run in `PI_DELEGATED_RUN_OWN_FOLDERS`, separated by `:`. A variable that names a place in them is left out, and so is such an entry of `PATH`. Two variables get another value instead: `TMPDIR` becomes the temporary folder that macOS keeps for your account, and `PI_CODING_AGENT_DIR` becomes the folder in `PI_DELEGATED_REAL_PI_FOLDER`. An endpoint whose state folder lies in the run's folders keeps every variable, because no other session uses it.
+
 ### Start the endpoint
 
-`script/setup --start-endpoint` starts the endpoint through the extension's own start path, with the same port, state folder and settings: `PI_CLAUDE_SUB_PORT`, `PI_CLAUDE_SUB_STATE_DIR`, `XDG_STATE_HOME` and `PI_CLAUDE_SUB_PYTHON`. It ignores `PI_DELEGATED_RUN`. It installs nothing. When the state folder holds no saved model list, it first asks Claude Code for one, with no model request, and saves it, because a delegated run offers only the saved list. If that fails, it prints a `note:` line and still starts the endpoint.
+`script/setup --start-endpoint` starts the endpoint through the extension's own start path, with the same port, state folder and settings: `PI_CLAUDE_SUB_PORT`, `PI_CLAUDE_SUB_STATE_DIR`, `XDG_STATE_HOME` and `PI_CLAUDE_SUB_PYTHON`. It ignores `PI_DELEGATED_RUN`, and the endpoint [keeps nothing of a delegated run](#what-the-endpoint-keeps-of-its-start). It installs nothing. When the state folder holds no saved model list, it first asks Claude Code for one, with no model request, and saves it, because a delegated run offers only the saved list. If that fails, it prints a `note:` line and still starts the endpoint.
 
 | Case | What it does | Exit code |
 |---|---|---|
