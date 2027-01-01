@@ -332,7 +332,9 @@ test("the Python that is named is found on the PATH that is given, before the ru
       assert.equal(endpoint.python(), join(ofRun, "bridge-python")),
     );
     withEnv({ PATH: ".:", [name]: "bridge-python" }, () => assert.equal(endpoint.python(), "bridge-python"));
-    withEnv({ PATH: ".:", [name]: "sh" }, () => assert.equal(endpoint.python(), "/bin/sh", "the system's folders"));
+    // The system's folders are /usr/bin, then /bin. Linux has sh in both, macOS only in /bin.
+    const system = ["/usr/bin/sh", "/bin/sh"].find((path) => existsSync(path));
+    withEnv({ PATH: ".:", [name]: "sh" }, () => assert.equal(endpoint.python(), system, "the system's folders"));
     withEnv({ [name]: "./bridge-python" }, () => assert.equal(endpoint.python(), join(process.cwd(), "bridge-python")));
     // The endpoint hands the variable on, from another folder and without the run's folders.
     const given = { HOME: opened, PATH: `${ofRun}:/usr/bin`, [`${ENV}_STATE_DIR`]: join(opened, "state") };
