@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- When two or more messages arrive together after a finished answer, the running Claude Code process now takes them as one turn, in order. Before, it took only a single message. With more, a new process started and got the whole conversation again as new tokens.
+- A delegated run no longer stops when its request falls into the moment between the old endpoint and the new one of an update. It now waits up to 15 seconds for the new one, as it did when it had seen the old one leave. The error that no endpoint is running comes after that wait. Before, it came at once.
+- `script/setup` no longer reports a failed install when the new background endpoint needs a few seconds to answer. It looks again for up to 15 seconds and still reports a replacement that never answers.
+- A program that closes an answer's stream while it waits for the next event now ends the request at once. Before, the request and its abort listener stayed until that event came. Pi itself never closes a stream this way.
+- When a resumed Claude Code session fails after it has handed Pi a tool call, Pi gets an error. Before, the connection could drop without one.
 - The endpoint no longer belongs to the program or the run that started it. On macOS it is its own responsible process, and it starts in the package's folder. When `script/setup` starts it in a delegated run, it keeps only the variables that an endpoint uses, without places that the launcher removes with the run. When its state folder is such a place, it still keeps all variables. Before, it always did, and the mark of a delegated run made it treat every session's requests as those of one. See [What the endpoint keeps of its start](docs/reference.md#what-the-endpoint-keeps-of-its-start).
 - A relative path or a bare program name in `PI_CLAUDE_SUB_PYTHON` now means the same Python for Pi, for `script/setup` and for an endpoint that starts in the desktop session. Before, the desktop session could not find a relative one.
 - When Pi or `script/setup` starts a program to ask about the login Keychain, it passes on only the absolute entries of `PATH`. Before, a relative or empty entry let that program pick up another one from the folder Pi was opened in.

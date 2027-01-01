@@ -1058,6 +1058,14 @@ class ServiceTableTest(ServiceFixture):
                 "The worker is answering with this package's code.",
             ),
             (
+                "late-replacement",
+                ("stale-code", "late-on-drain"),
+                "this",
+                True,
+                1,
+                "The worker is answering with this package's code.",
+            ),
+            (
                 "pending",
                 ("stale-code", "drop-port-on-drain"),
                 "this",
@@ -1211,7 +1219,14 @@ class ServiceTableTest(ServiceFixture):
                 self.env["XDG_STATE_HOME"] = str(self.home / "xdg-state")
             if case == "delegated":
                 self.env["PI_DELEGATED_RUN"] = "1"
-            return self.setup(self.port, *(("--check",) if case in {"read-only", "current"} else ()))
+            preload = None
+            if case in {"pending", "current-holders"}:
+                # No replacement comes. Setup's wait for one ends after a thirtieth of its time.
+                preload = self.home / "quick-clock.cjs"
+                preload.write_text(
+                    "const now = Date.now, began = now();\nDate.now = () => began + (now() - began) * 30;\n"
+                )
+            return self.setup(self.port, *(("--check",) if case in {"read-only", "current"} else ()), preload=preload)
         finally:
             self.env = env
             (legacy / "holders.json").unlink(missing_ok=True)

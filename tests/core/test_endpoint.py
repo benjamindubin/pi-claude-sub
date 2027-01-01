@@ -30,6 +30,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+from tests.core.fake_endpoint import RESUME_ERROR
 from tests.core.support import ENV_PREFIX, HERE, ROOT, TOOLS, WIRE, Endpoint, Response, bound, pid_alive, user
 from tests.core.temp_folders import socket_folder, temp_folder
 
@@ -327,6 +328,57 @@ class SilenceTest(unittest.TestCase):
             third = endpoint.messages(later, tools=TOOLS, headers=bound("c1", 3))
             self.assertEqual(third.text, "ECHO", third.error)
             self.assertEqual(len({p["pid"] for p in endpoint.prompts()}), 1, "the same native served every turn")
+
+    def after_one_turn(self, endpoint: Endpoint, *added: dict[str, Any]) -> tuple[Response, list[dict[str, Any]]]:
+        """One finished turn, then a request with the `added` messages. Its answer, and the prompts the CLI got."""
+        first = endpoint.messages([user("EARLIERTURN")], tools=TOOLS, headers=bound("c1", 1))
+        self.assertEqual(first.text, "DONE", first.error)
+        reply = {"role": "assistant", "content": [{"type": "text", "text": "DONE"}]}
+        second = endpoint.messages([user("EARLIERTURN"), reply, *added], tools=TOOLS, headers=bound("c1", 2))
+        return second, endpoint.prompts()
+
+    def test_messages_that_arrive_together_go_to_the_idle_session_in_order(self) -> None:
+        picture = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+        cases: dict[str, list[dict[str, Any]]] = {
+            "two": [user("NOTICE"), user("ORDER")],
+            "three, one with a picture": [
+                user("NOTICE"),
+                {"role": "user", "content": [{"type": "text", "text": "PICTURE"}, picture]},
+                user("ORDER"),
+            ],
+            "two, one of them blank": [user("  "), user("NOTICE"), user("ORDER")],
+        }
+        for name, added in cases.items():
+            with self.subTest(name), Endpoint() as endpoint:
+                second, prompts = self.after_one_turn(endpoint, *added)
+                self.assertEqual(second.text, "DONE", second.error)
+                self.assertEqual(len({p["pid"] for p in prompts}), 1, "the same native served both turns")
+                sent = json.dumps(prompts[-1]["prompt"])
+                self.assertNotIn("EARLIERTURN", sent, "the conversation is not sent again")
+                self.assertLess(sent.index("NOTICE"), sent.index("ORDER"))
+                self.assertNotIn("NOTICEORDER", sent, "the messages stay apart")
+                # The next turn finds both messages in the history the session holds.
+                history = [user("EARLIERTURN"), {"role": "assistant", "content": "DONE"}, *added]
+                third = endpoint.messages(
+                    [*history, {"role": "assistant", "content": "DONE"}, user("LATER")],
+                    tools=TOOLS,
+                    headers=bound("c1", 3),
+                )
+                self.assertEqual(third.text, "DONE", third.error)
+                self.assertEqual(len({p["pid"] for p in endpoint.prompts()}), 1, "the third turn goes on too")
+
+    def test_an_idle_session_takes_no_tool_result_and_no_changed_history(self) -> None:
+        result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "AAA"}]}
+        answer = {"role": "assistant", "content": [{"type": "text", "text": "ELSEWHERE"}]}
+        for name, added in {
+            "a tool result": [result, user("ORDER")],
+            "an answer": [user("NOTICE"), answer, user("ORDER")],
+        }.items():
+            with self.subTest(name), Endpoint() as endpoint:
+                second, prompts = self.after_one_turn(endpoint, *added)
+                self.assertEqual(second.text, "DONE", second.error)
+                self.assertEqual(len({p["pid"] for p in prompts}), 2, "a new native got the whole conversation")
+                self.assertIn("EARLIERTURN", json.dumps(prompts[-1]["prompt"]))
 
     def test_a_rate_limit_report_counts_as_output_and_reaches_the_receipt_but_not_pi(self) -> None:
         with Endpoint(env={self.SETTING: "2"}) as endpoint:
@@ -799,6 +851,44 @@ class OneShotTest(unittest.TestCase):
             self.assertEqual(len(unbound), 1, "the one-shot summary session is still running")
             summary.join(60)
             self.assertEqual(results["summary"].text, "DONE")
+
+
+class ResumeFailedTest(unittest.TestCase):
+    """A connector can resume a saved conversation. When that fails, Pi gets an answer or an error, in every order."""
+
+    def test_a_resume_that_fails_before_output_gives_one_fresh_session_in_the_same_response(self) -> None:
+        for way in ("raise", "queue"):
+            with self.subTest(way=way), Endpoint() as endpoint:
+                endpoint.log.with_suffix(".resume").write_text(way)
+                answer = endpoint.messages([user("CMD:ECHO")], headers=bound("c1", 1))
+                self.assertEqual(answer.text, "ECHO", answer.error)
+                self.assertEqual(len(endpoint.prompts()), 1, "one fresh session")
+
+    def test_a_second_failure_in_the_same_response_reaches_pi_as_an_error(self) -> None:
+        for way in ("raise", "queue"):
+            with self.subTest(way=way), Endpoint() as endpoint:
+                endpoint.log.with_suffix(".resume").write_text(f"{way}\n{way}")
+                answer = endpoint.messages([user("CMD:ECHO")], headers=bound("c1", 1))
+                self.assertIn(RESUME_ERROR, str(answer.error))
+                self.assertEqual(endpoint.prompts(), [], "no third session")
+                self.assertEqual(endpoint.status()["sessions"], [])
+
+    def test_a_resume_that_fails_after_its_tool_call_reaches_pi_as_an_error_and_ends_the_session(self) -> None:
+        with Endpoint() as endpoint:
+            endpoint.log.with_suffix(".resume").write_text("after-call")
+            question = user('CMD:TOOL read {"path": "a"}')
+            first = endpoint.messages([question], tools=TOOLS, headers=bound("c1", 1))
+            self.assertEqual(first.stop_reason, "tool_use", first.error)
+            call = first.tool_uses[0]
+            result = {"type": "tool_result", "tool_use_id": call["id"], "content": "AAA"}
+            history = [
+                question,
+                {"role": "assistant", "content": [{**call, "input": {"path": "a"}}]},
+                {"role": "user", "content": [result]},
+            ]
+            second = endpoint.messages(history, tools=TOOLS, headers=bound("c1", 2))
+            self.assertIn(RESUME_ERROR, str(second.error))
+            self.assertEqual(endpoint.status()["sessions"], [])
 
 
 class CompactionTest(unittest.TestCase):
