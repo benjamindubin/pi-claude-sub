@@ -46,12 +46,12 @@ const realPython = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python
 // everything else (serve) runs in the real Python. A serve writes its process id and port to `serving`, and a line for
 // each of its variables to `served-<port>`: the name, whether the value names a folder of a run, and only for the few
 // that the tests below give, the value. Every other value can be the caller's own, such as a key. Of PATH it is the
-// first entry.
+// first entry, and `:...` when more follow.
 const recorded = String.raw`BEGIN {
   for (name in ENVIRON) {
     value = ENVIRON[name]
     line = name "\t" (index(value, "/bridge-run-") ? 1 : 0)
-    if (name == "PATH") sub(/:.*/, "", value)
+    if (name == "PATH") sub(/:.+/, ":...", value)
     print line (name ~ /^(PATH|PI_CODING_AGENT_DIR|PWD|TMPDIR)$/ ? "\t" value : "")
   }
 }`;
@@ -286,7 +286,7 @@ test("started in a delegated run, it holds nothing of the run, and the next sess
   const { values } = served;
   assert.equal(values.PI_CODING_AGENT_DIR, join(home, "agent"));
   assert.equal(values.TMPDIR, execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" }).trim());
-  assert.equal(values.PATH, join(home, "bin"));
+  assert.equal(values.PATH, `${join(home, "bin")}:...`, "only the run's own entry is gone, and the others follow");
   // The run ends, and its folders go with it.
   rmSync(ofRun, { recursive: true });
   const next = await startCommand(shared);

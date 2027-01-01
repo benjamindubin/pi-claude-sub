@@ -326,8 +326,8 @@ const SYSTEM_PYTHON = "/usr/bin/python3";
 const systemPython = existsSync(SYSTEM_PYTHON) ? SYSTEM_PYTHON : (programOnPath("python3") ?? SYSTEM_PYTHON);
 
 /** macOS's own python3 runs the endpoint, so removing another Python leaves the bridge working. A path in
- * `<ENV>_PYTHON` means that path from the folder this session is opened in, and a bare name the program that the whole
- * PATH holds. Both are settled here, because the endpoint starts in another folder and can get a shorter PATH. */
+ * `<ENV>_PYTHON` means that path from the folder this session is opened in, and a bare name the program that an absolute
+ * entry of PATH holds. Both are settled here, because the endpoint starts in another folder and can get a shorter PATH. */
 export function python(environment: Record<string, string | undefined> = process.env): string {
   const named = environment[`${ENV}_PYTHON`];
   if (!named) return systemPython;

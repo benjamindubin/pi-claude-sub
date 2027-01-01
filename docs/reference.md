@@ -363,7 +363,7 @@ A launcher can name the folders that it removes after the run in `PI_DELEGATED_R
 
 Two variables get another value instead: `TMPDIR` becomes the temporary folder that macOS keeps for your account, and `PI_CODING_AGENT_DIR` becomes the folder in `PI_DELEGATED_REAL_PI_FOLDER`.
 
-The endpoint's Python is looked up on the run's whole `PATH`, so one in the run's folders still starts it. A sign-in file in those folders does not count when the bridge decides whether the endpoint has to start in the desktop session.
+When `PI_CLAUDE_SUB_PYTHON` holds a bare name, the bridge looks for that program in the absolute entries of the run's `PATH`, also in those that lie in the run's folders. It does this before it takes those entries out of the endpoint's environment, so a Python in the run's folders still starts the endpoint. A sign-in file in those folders does not count when the bridge decides whether the endpoint has to start in the desktop session.
 
 An endpoint whose state folder lies in the run's folders gets the same variables as in an ordinary session, also those of the run.
 
