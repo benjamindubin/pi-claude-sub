@@ -58,10 +58,11 @@ The session rule for unbound requests (conversation binding is described below).
    whose trailing tool_result ids are not non-empty strings, each used once, is refused (400)
    before any session is chosen. A delivery that fails ends the session with an error.
 2. Only for a connector that supports later turns: an idle session (live, not held, not
-   running a turn) takes a request whose messages are its accepted list plus one user message
-   with no tool_result block, when the controls match. The accepted list is the last turn's
-   request messages plus the reply streamed for it, in the normalized form below. The new
-   message goes to the CLI's open input. If more than one idle session matches, none takes it.
+   running a turn) takes a request whose messages are its accepted list plus one or more user
+   messages with no tool_result block, when the controls match. The accepted list is the last
+   turn's request messages plus the reply streamed for it, in the normalized form below. The new
+   messages go to the CLI's open input as one, in order. If more than one idle session matches,
+   none takes them.
 3. Anything else starts a fresh session from the full history and ends no other session,
    except that a held session whose call ids intersect any tool_result id in the request, and
    which rule 1 did not match, is closed as `replaced`. The reaper closes a held or idle
@@ -4454,6 +4455,17 @@ def trailing_user_blocks(messages: list[Any]) -> list[Any]:
     return tail
 
 
+def newest_as_one(messages: list[Any], count: int) -> dict[str, Any]:
+    """The last `count` messages that hold something, as one user message with their blocks in order."""
+    newest: list[Any] = []
+    for message in reversed(messages):
+        if len(newest) == count:
+            break
+        if normalized_messages([message]):
+            newest.append(message)
+    return {"role": "user", "content": [block for message in reversed(newest) for block in content_blocks(message)]}
+
+
 CONVERSATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 EXTENSION_HEADER = "x-pi-extension"
 GENERATION = re.compile(r"[0-9]{1,18}")
@@ -5127,6 +5139,7 @@ class Provider:
         match = None
         stale = []
         turns = []
+        new_messages = 0
         notice_turns = []
         answered_ids = self._all_result_ids(messages)
         # One lock, also cancel's and every close-by-conversation's, covers the choice of a session
@@ -5189,11 +5202,15 @@ class Provider:
                     and session.controls == controls
                     and same_conversation
                     and accepted is not None
-                    and len(history) == len(accepted) + 1
-                    and history[:-1] == accepted
-                    and history[-1][0] == "user"
+                    and len(history) > len(accepted)
+                    and history[: len(accepted)] == accepted
+                    and all(
+                        role == "user" and all(block[0] != "tool_result" for block in blocks)
+                        for role, blocks in history[len(accepted) :]
+                    )
                 ):
                     turns.append(session)
+                    new_messages = len(history) - len(accepted)
                 elif (
                     idle
                     and notice_history is not None
@@ -5275,7 +5292,9 @@ class Provider:
         if taken is not None:
             try:
                 connector.prepare_notice(taken, notice, direct=direct_notice, client_version=notice_client)
-                taken.next_turn({"role": "user", "content": notice} if direct_notice else last)
+                taken.next_turn(
+                    {"role": "user", "content": notice} if direct_notice else newest_as_one(messages, new_messages)
+                )
             except ProviderError as exc:
                 ended = taken._close_request_error(exc.outcome, str(exc))
                 if ended:

@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- When two or more messages arrive together after a finished answer, the running Claude Code process now takes them as one turn, in order. Before, it took only a single message. With more, a new process started and got the whole conversation again as new tokens.
 - The endpoint no longer belongs to the program or the run that started it. On macOS it is its own responsible process, and it starts in the package's folder. When `script/setup` starts it in a delegated run, it keeps only the variables that an endpoint uses, without places that the launcher removes with the run. When its state folder is such a place, it still keeps all variables. Before, it always did, and the mark of a delegated run made it treat every session's requests as those of one. See [What the endpoint keeps of its start](docs/reference.md#what-the-endpoint-keeps-of-its-start).
 - A relative path or a bare program name in `PI_CLAUDE_SUB_PYTHON` now means the same Python for Pi, for `script/setup` and for an endpoint that starts in the desktop session. Before, the desktop session could not find a relative one.
 - When Pi or `script/setup` starts a program to ask about the login Keychain, it passes on only the absolute entries of `PATH`. Before, a relative or empty entry let that program pick up another one from the folder Pi was opened in.
