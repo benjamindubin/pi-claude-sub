@@ -1,5 +1,5 @@
 #!/bin/sh
-# Scans the whole repository for security mistakes with Semgrep. script/check runs it, and a finding fails it.
+# Scans repository files for security mistakes with Semgrep. script/check runs it, and a finding fails it.
 #
 # The rule packs are downloaded for each scan, because their license does not allow a copy in a repository. When
 # Semgrep, curl or a pack is missing, the scan is reported as skipped, or fails under CHECK_REQUIRE_ALL=1, as in CI.
@@ -47,7 +47,7 @@ done
 # names the rule alone.
 status=0
 TMPDIR="$scratch/tmp" semgrep scan --jobs "$jobs" --metrics=off --disable-version-check --no-rewrite-rule-ids \
-  --quiet --error \
+  --quiet --error --timeout 0 \
   --config "$scratch/default.yml" --config "$scratch/secrets.yml" --config "$scratch/command-injection.yml" . \
   >"$scratch/log" 2>&1 || status=$?
 [ "$status" = 0 ] || cat "$scratch/log" >&2
