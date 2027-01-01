@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- The endpoint no longer belongs to the program or the run that started it. On macOS it is its own responsible process, and it starts in the package's folder. When `script/setup` starts it in a delegated run, it keeps only the variables that an endpoint uses, without places that the launcher removes with the run. When its state folder is such a place, it still keeps all variables. Before, it always did, and the mark of a delegated run made it treat every session's requests as those of one. See [What the endpoint keeps of its start](docs/reference.md#what-the-endpoint-keeps-of-its-start).
+- A relative path or a bare program name in `PI_CLAUDE_SUB_PYTHON` now means the same Python for Pi, for `script/setup` and for an endpoint that starts in the desktop session. Before, the desktop session could not find a relative one.
 - When Pi or `script/setup` starts a program to ask about the login Keychain, it passes on only the absolute entries of `PATH`. Before, a relative or empty entry let that program pick up another one from the folder Pi was opened in.
 - When `PI_CLAUDE_SUB_SECURITY` names a program without a folder, the bridge looks for it on the `PATH` of the environment it checks. Before, it always used Pi's own `PATH`.
 - Pi counts the prompt of an answer once when the answer reaches it in two messages, as when Claude calls a second tool after Pi has run the first. Before, both messages held the whole prompt, so the tokens and the cost of a session were too high. In two days of real work, 13.5% of the prompt tokens were counted twice. Your plan's real use was never affected, and the size of the context stays right.

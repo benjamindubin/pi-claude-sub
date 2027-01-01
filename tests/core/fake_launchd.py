@@ -49,7 +49,8 @@ Both keep their state in the world folder FAKE_LAUNCHD_WORLD names:
 - `drains.jsonl`: one JSON line per accepted `/v1/drain` request: `{"port", "instance", "body"}`.
 
 An endpoint that is not the service exits once it is draining with no open turn, as an on-demand endpoint does. The
-service's endpoint keeps answering until bootout stops it. Ports 18766 and 18767 are refused.
+service's endpoint keeps answering until bootout stops it. Every endpoint ends when the world folder is gone. Ports
+18766 and 18767 are refused.
 """
 
 from __future__ import annotations
@@ -77,6 +78,19 @@ FORBIDDEN = {18766, 18767, 18780}
 
 def world() -> Path:
     return Path(os.environ["FAKE_LAUNCHD_WORLD"])
+
+
+def end_with_the_world() -> None:
+    """End this process once the world folder is gone. The folder goes with its test, and also with a whole suite that
+    is stopped before the test can stop this process. It has a session of its own, so no signal to the suite reaches it.
+    """
+
+    def watch() -> None:
+        while world().is_dir():
+            time.sleep(0.5)
+        os._exit(0)
+
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def second(step: str) -> threading.Thread | None:
@@ -289,6 +303,7 @@ def endpoint(args: list[str]) -> int:
     service = "--service" in args
     with (world() / "endpoints").open("a") as log:
         log.write(f"{os.getpid()}\n")
+    end_with_the_world()
     sys.path.insert(0, str(ROOT / "endpoint" / "core"))
     import provider_core  # noqa: PLC0415
 
@@ -469,6 +484,7 @@ def supervise(args: list[str]) -> int:
     path = str(Path(__file__).resolve())
     with (world() / "endpoints").open("a") as log:
         log.write(f"{os.getpid()}\n")
+    end_with_the_world()
     endpoint = None
     stopping = False
 

@@ -72,9 +72,7 @@ Run `script/setup --revert-service` to remove the service without changing the r
 
 ## Environment variables
 
-`PI_CLAUDE_SUB_STATE_DIR`, `PI_CLAUDE_SUB_CATALOG_DIR`, `PI_CLAUDE_SUB_SECURITY` and `PI_CLAUDE_SUB_SIGN_IN_FILES` accept a relative path, which means that path from the folder you start Pi or `script/setup` in. `PI_CLAUDE_SUB_CLAUDE` must be an absolute path, as its row says, and the bridge ignores a relative `XDG_STATE_HOME`.
-
-Give `PI_CLAUDE_SUB_PYTHON` as an absolute path. A relative one works only while the endpoint starts from Pi itself, not through the desktop session.
+`PI_CLAUDE_SUB_STATE_DIR`, `PI_CLAUDE_SUB_CATALOG_DIR`, `PI_CLAUDE_SUB_PYTHON`, `PI_CLAUDE_SUB_SECURITY` and `PI_CLAUDE_SUB_SIGN_IN_FILES` accept a relative path, which means that path from the folder you start Pi or `script/setup` in. A program name without a `/`, such as `python3`, is looked up on `PATH` instead. `PI_CLAUDE_SUB_CLAUDE` must be an absolute path, as its row says, and the bridge ignores a relative `XDG_STATE_HOME`.
 
 The bridge looks for `claude`, `node` and `python3` only in the absolute entries of `PATH`. A relative or an empty entry leads into the folder you open in Pi, which must not choose the program. For the same reason, the bridge and `script/setup` ignore `PYTHONPATH` and every other variable whose name begins with `PYTHON`, and setup ignores `NODE_PATH`. `NODE_OPTIONS` applies to setup, as it does to Pi.
 
