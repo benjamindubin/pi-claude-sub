@@ -2424,6 +2424,8 @@ def run_pool() -> int:
                     not_started.append({"name": jname, "reason": reason})
                     pruned = True
 
+        # Finishing a job can discover that the output reader has gone.
+        drain_stop_events()
         if stop_signal is not None:
             for jname in list(pending):
                 pending.remove(jname)
