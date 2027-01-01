@@ -349,7 +349,7 @@ A Pi with an unwritable state folder gets an error naming that folder and the sy
 
 ### What the endpoint keeps of its start
 
-Every session uses the same endpoint, and it can outlive the one that started it. So it starts in the package's folder, not in the folder Pi is opened in. A relative path in `PI_CLAUDE_SUB_PYTHON` or `TMPDIR` still means the folder where you ran Pi or setup.
+Every session uses the same endpoint, and it can outlive the one that started it. So it starts in the package's folder, not in the folder Pi is opened in. A relative path in `PI_CLAUDE_SUB_PYTHON` or `TMPDIR` means that path from the folder you start Pi or `script/setup` in, also when the endpoint starts in the desktop session. A Python named without a `/` is looked up on the `PATH` of Pi or setup.
 
 On macOS, the endpoint is its own responsible process. macOS otherwise counts a program as a part of the program that started it. When macOS cannot separate them, the endpoint starts anyway and writes this line to `endpoint.log`, with the reason:
 
@@ -359,9 +359,11 @@ the endpoint counts as a part of the program that started it: <reason>
 
 A Pi in a delegated run never starts an endpoint, but `script/setup` can start one there. That endpoint keeps only these variables: `HOME`, `PATH`, `LANG`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `PYTHONDONTWRITEBYTECODE`, `PI_CODING_AGENT_DIR`, an absolute `XDG_STATE_HOME`, and those that start with `PI_CLAUDE_SUB_`.
 
-A launcher can name the folders that it removes after the run in `PI_DELEGATED_RUN_OWN_FOLDERS`, separated by `:`. Only absolute paths count there. A variable that names a place in them is left out, also when only a link in them leads to that place. `PATH` and `PI_CLAUDE_SUB_SIGN_IN_FILES` lose just those entries. When every sign-in file went with the run, that variable is left out too, and the usual files count. A list that was given empty stays empty, and means no file.
+A launcher can name the folders that it removes after the run in `PI_DELEGATED_RUN_OWN_FOLDERS`, separated by `:`. Only absolute paths count there. A variable that names a place in them is left out. So is one whose path only leads through them, for example by a link. `PATH` and `PI_CLAUDE_SUB_SIGN_IN_FILES` lose just those entries. When every sign-in file went with the run, that variable is left out too, and the usual files count. A list that was given empty stays empty, and means no file.
 
 Two variables get another value instead: `TMPDIR` becomes the temporary folder that macOS keeps for your account, and `PI_CODING_AGENT_DIR` becomes the folder in `PI_DELEGATED_REAL_PI_FOLDER`.
+
+The endpoint's Python is looked up on the run's whole `PATH`, so one in the run's folders still starts it. A sign-in file in those folders does not count when the bridge decides whether the endpoint has to start in the desktop session.
 
 An endpoint whose state folder lies in the run's folders gets the same variables as in an ordinary session, also those of the run.
 

@@ -176,7 +176,7 @@ function say(line = "") {
 await loadOwnTypeScript();
 const shared = await import("../extensions/endpoint.ts");
 const { local } = await import("../extensions/local-request.ts");
-const { endpointEnvironment, keychainState, shellQuote, signInFile, signInUnreadableHere } = shared;
+const { endpointEnvironment, keychainState, python, shellQuote, signInFile, signInUnreadableHere } = shared;
 const { DEFAULT_LOGIN_EXPIRY_WARN_DAYS, reserveTable, validSignInExpiresAt, wholeSetting } = await import(
   "../extensions/usage-fields.ts"
 );
@@ -292,7 +292,6 @@ function removeStateFolder(spelling) {
   return failures;
 }
 
-const python = () => process.env[`${ENV}_PYTHON`] || (existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3");
 const endpoint = join(repo, "endpoint", "endpoint.py");
 
 /**

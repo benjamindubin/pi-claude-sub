@@ -17,6 +17,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -116,6 +117,7 @@ export function endpointEnvironment(
   }
   const security = environment[`${ENV}_SECURITY`];
   if (security?.includes("/")) decided[`${ENV}_SECURITY`] = resolve(security);
+  if (environment[`${ENV}_PYTHON`]) decided[`${ENV}_PYTHON`] = python(environment);
   const signInList = environment[`${ENV}_SIGN_IN_FILES`];
   if (signInList !== undefined) {
     const home = environment.HOME || homedir();
@@ -143,6 +145,32 @@ export function keepsVariable(name: string, value: string | undefined): value is
 }
 
 /**
+ * Where `path` leads from the real folder `from`, part by part and link by link as the system follows it, or null as soon
+ * as a step is one of the real `folders`. `open` holds the links that are being followed: one that leads back to itself
+ * leads nowhere, and counts as a plain name.
+ */
+function followed(path: string, folders: string[], from = "/", open: string[] = []): string | null {
+  let here: string | null = isAbsolute(path) ? "/" : from;
+  for (const part of path.split("/")) {
+    const next = join(here, part);
+    if (folders.includes(next)) return null;
+    const link = open.includes(next) ? undefined : linkAt(next);
+    here = link === undefined ? next : followed(link, folders, here, [...open, next]);
+    if (here === null) return null;
+  }
+  return here;
+}
+
+/** What the symbolic link at `path` holds, or undefined when there is no link that can be read. */
+function linkAt(path: string): string | undefined {
+  try {
+    return readlinkSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The environment an endpoint starts with. An ordinary session's is `endpointEnvironment`. In a delegated run, only
  * setup starts one (`notOwner`), and other sessions use it after the run. So it keeps the variables of `keepsVariable`
  * and the account's name and shell, which launchd gives its own jobs, and no place that goes with the folders that the
@@ -155,14 +183,11 @@ export function startEnvironment(
   const decided = endpointEnvironment(environment);
   if (environment[DELEGATED_VARIABLE] !== "1") return decided;
   const folders = (environment.PI_DELEGATED_RUN_OWN_FOLDERS ?? "").split(delimiter).filter(isAbsolute).map(realPath);
-  /** Whether the way to `path`, as it is spelled, leads through one of the run's folders. */
-  const leadsThrough = (path: string): boolean =>
-    folders.includes(realPath(path)) || (dirname(path) !== path && leadsThrough(dirname(path)));
-  // A link in the run's folders goes with them, wherever it leads.
+  // A link in the run's folders goes with them, wherever it leads, and so does every way that uses it.
   const ofTheRun = (path: string | undefined): boolean =>
-    path !== undefined && isAbsolute(path) && (leadsThrough(resolve(path)) || leadsThrough(realPath(path)));
+    path !== undefined && isAbsolute(path) && followed(path, folders) === null;
   const state = realPath(String(decided[`${ENV}_STATE_DIR`]));
-  if (leadsThrough(state)) return decided;
+  if (ofTheRun(state)) return decided;
   const kept: Record<string, string | undefined> = Object.fromEntries(
     Object.entries(decided).filter(
       ([name, value]) =>
@@ -301,10 +326,12 @@ const SYSTEM_PYTHON = "/usr/bin/python3";
 const systemPython = existsSync(SYSTEM_PYTHON) ? SYSTEM_PYTHON : (programOnPath("python3") ?? SYSTEM_PYTHON);
 
 /** macOS's own python3 runs the endpoint, so removing another Python leaves the bridge working. A path in
- * `<ENV>_PYTHON` means that path from the folder this session is opened in, and the endpoint starts in another one. */
-export function python(): string {
-  const named = env("PYTHON");
-  return named?.includes("/") ? resolve(named) : (named ?? systemPython);
+ * `<ENV>_PYTHON` means that path from the folder this session is opened in, and a bare name the program that the whole
+ * PATH holds. Both are settled here, because the endpoint starts in another folder and can get a shorter PATH. */
+export function python(environment: Record<string, string | undefined> = process.env): string {
+  const named = environment[`${ENV}_PYTHON`];
+  if (!named) return systemPython;
+  return named.includes("/") ? resolve(named) : (programOnPath(named, absolutePath(environment.PATH)) ?? named);
 }
 
 // ── Who may own the endpoint ─────────────────────────────────────────────────────────────────────────────────
@@ -430,16 +457,17 @@ export function keychainState(environment: Record<string, string | undefined> = 
   );
 }
 
-async function desktopSignInNeeded(): Promise<boolean> {
-  if (process.platform !== "darwin" || signInFile()) return false;
-  const file = loginKeychain();
+/** Whether an endpoint with this environment can read the CLI's sign-in only in the desktop session. */
+async function desktopSignInNeeded(environment: Record<string, string | undefined> = process.env): Promise<boolean> {
+  if (process.platform !== "darwin" || signInFile(environment)) return false;
+  const file = loginKeychain(environment);
   if (!existsSync(file)) return false;
-  const question = keychainQuestion(file, process.env);
+  const question = keychainQuestion(file, environment);
   if (!question) return false;
   const [program, args] = question;
   return await new Promise((resolve) => {
     try {
-      const env = { ...process.env, PATH: absolutePath(process.env.PATH) };
+      const env = { ...environment, PATH: absolutePath(environment.PATH) };
       execFile(program, args, { env, timeout: 5_000 }, (error, out, err) => {
         resolve(keychainAnswer(!error, out, err, error?.message ?? "").state === "locked");
       });
@@ -1105,9 +1133,14 @@ function guiMessage(key: string, domain: string, detail = ""): Error {
 
 /** One launchd job per start. Its wrapper owns the endpoint until exit; the caller-side supervisor can unload
  * exactly this job if the start fails before handoff. Neither process acts on another start’s label. */
-async function guiJobPlist(args: string[], label: string, deadline: number): Promise<string> {
+async function guiJobPlist(
+  args: string[],
+  environment: Record<string, string | undefined>,
+  label: string,
+  deadline: number,
+): Promise<string> {
   const envVars: Record<string, string> = {};
-  for (const [key, value] of Object.entries(startEnvironment())) {
+  for (const [key, value] of Object.entries(environment)) {
     if (keepsVariable(key, value)) envVars[key] = value;
   }
   if (!envVars.HOME) envVars.HOME = homedir();
@@ -1430,7 +1463,9 @@ async function attemptStart(
     const again = silent.note(await probe());
     last = again;
     if (again.kind === "ours" || again.kind === "foreign") continue;
-    const desktop = await desktopSignInNeeded();
+    // The endpoint reads the sign-in with these variables, so they also decide where it starts.
+    const environment = startEnvironment();
+    const desktop = await desktopSignInNeeded(environment);
     if (Date.now() >= deadline) break;
     const domain = `gui/${process.getuid?.() ?? 0}`;
     let parameters = endpointArgs();
@@ -1443,6 +1478,7 @@ async function attemptStart(
       try {
         const plist = await guiJobPlist(
           [systemPython, "-B", START_SUPERVISOR, "--desktop-job", ...task, ...parameters],
+          environment,
           label,
           deadline,
         );
@@ -1462,7 +1498,7 @@ async function attemptStart(
         // endpoint is.
         cwd: realPath(ROOT),
         stdio: ["pipe", "pipe", out],
-        env: startEnvironment(),
+        env: environment,
       });
     } finally {
       closeSync(out);

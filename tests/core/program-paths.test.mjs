@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import * as endpoint from "../../extensions/endpoint.ts";
@@ -268,6 +268,82 @@ test("what is reached only through a link in the run's folders goes with the run
       assert.equal(linked[`${ENV}_STATE_DIR`], realpathSync(state));
       assert.equal(linked.OTHER, undefined);
     }
+});
+
+test("a path goes with the run as soon as one step on its way is in the run's folders", () => {
+  const run = realpathSync(tempDir("bridge-run-"));
+  const home = realpathSync(tempDir("bridge-home-"));
+  const at = (/** @type {string} */ name) => join(home, name);
+  for (const folder of [join(run, "inside"), at("bin"), at("state")]) mkdirSync(folder);
+  const links = {
+    [join(run, "link")]: at("bin"),
+    [join(run, "inside", "bin")]: at("bin"),
+    [join(run, "state")]: at("state"),
+    [join(run, "round")]: at("round"),
+    [at("into")]: join(run, "inside"),
+    [at("chain")]: join(run, "link"),
+    [at("longer")]: "chain",
+    [at("relative")]: relative(home, join(run, "link")),
+    [at("to-state")]: join(run, "state"),
+    [at("round")]: join(run, "round"),
+    [at("own")]: "bin",
+    [at("own-chain")]: at("own"),
+    [at("loop")]: "loop",
+    [at("one")]: "two",
+    [at("two")]: at("one"),
+    [at("grows")]: "grows/more",
+  };
+  for (const [link, target] of Object.entries(links)) symlinkSync(target, link);
+  const start = (/** @type {Record<string, string>} */ more) =>
+    endpoint.startEnvironment({
+      HOME: home,
+      PI_DELEGATED_RUN: "1",
+      PI_DELEGATED_RUN_OWN_FOLDERS: run,
+      [`${ENV}_STATE_DIR`]: at("state"),
+      OTHER: "of the run",
+      ...more,
+    });
+  const through = [at("into/bin"), at("chain"), at("longer"), at("relative"), at("round"), join(run, "missing")];
+  for (const path of [...through, `${run}/../${basename(home)}/bin`]) {
+    const handed = start({ PATH: `${path}:/usr/bin`, [`${ENV}_CATALOG_DIR`]: path });
+    assert.equal(handed.PATH, "/usr/bin", path);
+  }
+  for (const path of through)
+    assert.equal(start({ [`${ENV}_CATALOG_DIR`]: path })[`${ENV}_CATALOG_DIR`], undefined, path);
+  // None of these ever touches the run. A link that leads back to itself leads nowhere.
+  for (const name of ["bin", "own", "own-chain", "own-chain/missing", "bin/../own", "loop", "one/more", "grows"])
+    assert.equal(start({ PATH: `${home}/${name}:/usr/bin` }).PATH, `${home}/${name}:/usr/bin`, name);
+  // A shared state folder that is reached through the run is named by its real place, and one that lies in it is the run's.
+  const shared = start({ [`${ENV}_STATE_DIR`]: at("to-state") });
+  assert.deepEqual([shared[`${ENV}_STATE_DIR`], shared.OTHER], [at("state"), undefined]);
+  const own = start({ [`${ENV}_STATE_DIR`]: at("into/state") });
+  assert.deepEqual([own[`${ENV}_STATE_DIR`], own.OTHER], [at("into/state"), "of the run"]);
+});
+
+test("the Python that is named is found on the PATH that is given, before the run's folders are left out", () => {
+  const opened = tempDir("bridge-opened-");
+  const ofRun = tempDir("bridge-run-");
+  for (const folder of [opened, ofRun]) writeFileSync(join(folder, "bridge-python"), "#!/bin/sh\n", { mode: 0o755 });
+  const name = `${ENV}_PYTHON`;
+  const before = process.cwd();
+  process.chdir(opened);
+  try {
+    withEnv({ PATH: `.:${ofRun}:/usr/bin`, [name]: "bridge-python" }, () =>
+      assert.equal(endpoint.python(), join(ofRun, "bridge-python")),
+    );
+    withEnv({ PATH: ".:", [name]: "bridge-python" }, () => assert.equal(endpoint.python(), "bridge-python"));
+    withEnv({ PATH: ".:", [name]: "sh" }, () => assert.equal(endpoint.python(), "/bin/sh", "the system's folders"));
+    withEnv({ [name]: "./bridge-python" }, () => assert.equal(endpoint.python(), join(process.cwd(), "bridge-python")));
+    // The endpoint hands the variable on, from another folder and without the run's folders.
+    const given = { HOME: opened, PATH: `${ofRun}:/usr/bin`, [`${ENV}_STATE_DIR`]: join(opened, "state") };
+    const run = { PI_DELEGATED_RUN: "1", PI_DELEGATED_RUN_OWN_FOLDERS: ofRun };
+    assert.equal(endpoint.startEnvironment({ ...given, [name]: "bridge-python" })[name], join(ofRun, "bridge-python"));
+    assert.equal(endpoint.startEnvironment({ ...given, ...run, [name]: "bridge-python" })[name], undefined);
+    assert.equal(endpoint.startEnvironment({ ...given, ...run, [name]: "./mine" })[name], join(process.cwd(), "mine"));
+    assert.ok(!(name in endpoint.endpointEnvironment(given)));
+  } finally {
+    process.chdir(before);
+  }
 });
 
 test("a relative entry among the run's folders counts for nothing", () => {
