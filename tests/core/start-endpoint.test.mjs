@@ -251,6 +251,8 @@ test("started in a delegated run, it holds nothing of the run, and the next sess
       PI_DELEGATED_REAL_PI_FOLDER: join(home, "agent"),
       PI_CODING_AGENT_DIR: piOfRun,
       TMPDIR: folders.temporary,
+      // Without a locale, macOS's python3 adds one of its own to the variables below.
+      LANG: "en_US.UTF-8",
       PATH: `${join(piOfRun, "bin")}:${join(home, "bin")}:${process.env.PATH}`,
       [`${ENV}_CATALOG_DIR`]: join(folders.temporary, "catalog"),
       ONLY_FOR_THE_RUN: "1",

@@ -70,6 +70,7 @@
         "tests.core.test_endpoint.TokenNumbersTest",
         "tests.core.test_endpoint.ToolCallTest",
         "tests.core.test_endpoint.TrustedCallerTest",
+        "tests.core.test_fake_launchd.FakeLaunchdEndsTest",
         "tests.core.test_held_continuation.FoldedSteerLimitTest",
         "tests.core.test_held_continuation.HeldContinuationHttpTest",
         "tests.core.test_held_continuation.HeldContinuationTest",
@@ -236,7 +237,7 @@
         "python3",
         "-B"
       ],
-      "expect": 541
+      "expect": 544
     },
     {
       "name": "unit-py",
