@@ -1,7 +1,7 @@
 // A Pi that cannot own the endpoint, because it is a delegated run (PI_DELEGATED_RUN=1) or because it cannot write
 // the state folder, uses a running endpoint and never starts one. It takes no lock, starts no process (no endpoint,
 // no model-list refresh, no usage reading), writes no usage file for a router and prints nothing for what it skips.
-// With no endpoint running, its request fails with one error that names the start command. Each case runs the
+// With no endpoint running until the start wait ends, its request fails with one error that names the start command. Each case runs the
 // extension in a process of its own, with its own port and state folder, and a stand-in for the endpoint's Python
 // that records every call. Shared core.
 import assert from "node:assert/strict";
@@ -119,8 +119,9 @@ async function runningEndpoint(identity = mine, status = {}, afterStatus = () =>
 const runner = join(home, "runner.mjs");
 writeFileSync(
   runner,
-  `import { copyFileSync, rmSync } from "node:fs";
+  `import { copyFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
+import { Socket } from "node:net";
 // As Pi does for a new conversation, "fresh" loads every file of the extension again.
 registerHooks({
   resolve(specifier, context, next) {
@@ -158,6 +159,22 @@ ext = await import(file + "?fresh");
 load();
 handlers.session_start({ reason: "new" }, ctx);
 let result;
+if (process.env.BRIDGE_TEST_REFUSED) {
+  // Says when the request below finds the port closed.
+  const connect = Socket.prototype.connect;
+  Socket.prototype.connect = function (...args) {
+    this.once("error", (error) => {
+      if (error.code === "ECONNREFUSED") writeFileSync(process.env.BRIDGE_TEST_REFUSED, "");
+    });
+    return connect.apply(this, args);
+  };
+}
+if (process.env.BRIDGE_TEST_QUICK_CLOCK) {
+  // The start wait ends after a thirtieth of its time.
+  const now = Date.now;
+  const began = now();
+  Date.now = () => began + (now() - began) * 30;
+}
 try {
   const found = await ext.ensureEndpoint();
   result = { pid: found.pid };
@@ -293,10 +310,33 @@ test("a delegated run waits through an endpoint handover without touching it", a
   );
 });
 
+test("a delegated run whose first look finds the port closed between two endpoints is answered by the new one", async (t) => {
+  fresh(t);
+  asked.length = 0;
+  const before = stamp();
+  const refused = join(home, "refused");
+  t.after(() => rmSync(refused, { force: true }));
+  let ended = false;
+  const running = runExtension({ PI_DELEGATED_RUN: "1", BRIDGE_TEST_REFUSED: refused }).finally(() => {
+    ended = true;
+  });
+  while (!existsSync(refused) && !ended) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(existsSync(refused), "the request found the port closed");
+  const replacement = await runningEndpoint(mine, { pid: 4343, instance: "b".repeat(32) });
+  t.after(() => replacement.close());
+  const run = await running;
+  assert.equal(run.parsed.pid, 4343, JSON.stringify(run.parsed));
+  assertNothingTouched(run, before);
+  assert.ok(
+    asked.every((path) => path === "/status"),
+    JSON.stringify(asked),
+  );
+});
+
 test("a delegated run with no endpoint running fails with one error that names the start command", async (t) => {
   fresh(t);
   const before = stamp();
-  const run = await runExtension({ PI_DELEGATED_RUN: "1" });
+  const run = await runExtension({ PI_DELEGATED_RUN: "1", BRIDGE_TEST_QUICK_CLOCK: "1" });
   const message = String(run.parsed.error);
   assert.match(message, /no .*endpoint is running for this delegated run/);
   assert.ok(message.includes(ext.START_COMMAND), message);
@@ -388,7 +428,7 @@ test("a Pi that cannot write the state folder, with no endpoint running, names t
   fresh(t);
   chmodSync(state, 0o500);
   const before = stamp();
-  const run = await runExtension({});
+  const run = await runExtension({ BRIDGE_TEST_QUICK_CLOCK: "1" });
   const message = String(run.parsed.error);
   assert.match(message, /no .*endpoint is running/);
   assert.ok(message.includes(state), message);
@@ -575,7 +615,7 @@ test("inside a sandbox that refuses writes to the state folder, the start path s
   fresh(t);
   const profile = `(version 1)(allow default)(deny file-write* (subpath ${JSON.stringify(state)}))`;
   const before = stamp();
-  const run = await runExtension({}, [sandbox, "-p", profile]);
+  const run = await runExtension({ BRIDGE_TEST_QUICK_CLOCK: "1" }, [sandbox, "-p", profile]);
   const message = String(run.parsed.error);
   assert.match(message, /no .*endpoint is running/);
   assert.match(message, /not writable/);
@@ -592,7 +632,11 @@ test("inside a sandbox that refuses writes where the state folder would be, with
   // subtree where the state folder would be created.
   const absent = join(home, "absent", "state");
   const profile = `(version 1)(allow default)(deny file-write* (subpath ${JSON.stringify(join(home, "absent"))}))`;
-  const run = await runExtension({ [`${ENV}_STATE_DIR`]: absent }, [sandbox, "-p", profile]);
+  const run = await runExtension({ [`${ENV}_STATE_DIR`]: absent, BRIDGE_TEST_QUICK_CLOCK: "1" }, [
+    sandbox,
+    "-p",
+    profile,
+  ]);
   const message = String(run.parsed.error);
   assert.match(message, /no .*endpoint is running/);
   assert.match(message, /not writable/);

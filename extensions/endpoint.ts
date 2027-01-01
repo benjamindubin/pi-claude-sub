@@ -1034,9 +1034,9 @@ export async function ensureEndpoint(
 }
 
 /** For a Pi that may not own the endpoint: this Pi's own endpoint when one answers; else one error that says why and
- * names the start command. It takes no lock, creates no folder, starts nothing and asks no endpoint to exit. An
- * endpoint that listens but does not answer yet (one starting) is waited for up to START_TIMEOUT_MS, the start path's
- * own limit. */
+ * names the start command. It takes no lock, creates no folder, starts nothing and asks no endpoint to exit. It waits
+ * up to START_TIMEOUT_MS, the start path's own limit, for an endpoint that does not answer yet, and also while nothing
+ * listens: between the old endpoint of an update and the new one, the port is closed for a moment. */
 async function useEndpoint(reason: NotOwner, bound?: Bound): Promise<Status> {
   const silent = new SilentProbes();
   try {
@@ -1048,7 +1048,6 @@ async function useEndpoint(reason: NotOwner, bound?: Bound): Promise<Status> {
 
 async function waitForEndpoint(reason: NotOwner, silent: SilentProbes, bound?: Bound): Promise<Status> {
   const deadline = Date.now() + START_TIMEOUT_MS;
-  let handover = false;
   for (;;) {
     const found = silent.note(await probe());
     if (found.kind === "foreign")
@@ -1069,16 +1068,13 @@ async function waitForEndpoint(reason: NotOwner, silent: SilentProbes, bound?: B
         throw new Error(`${PACKAGE}'s endpoint on port ${PORT}: ${unidentifiedEndpointNote()}`);
       // A draining endpoint is being replaced once its admitted turns end: wait for the replacement within the start
       // limit. A delegated run waits only for an endpoint that speaks this Pi's protocol.
-      if (found.status.draining === true && (!reason.delegated || found.status.protocol === PROTOCOL)) {
-        handover = true;
-      } else {
+      if (found.status.draining !== true || (reason.delegated && found.status.protocol !== PROTOCOL))
         throw new Error(
           `${PACKAGE}'s endpoint on port ${PORT} is not this Pi's (${why}), and ${whoCannot(reason)}; ` +
             `run ${START_COMMAND} to replace it`,
         );
-      }
     }
-    if ((found.kind === "none" && !handover) || Date.now() >= deadline) {
+    if (Date.now() >= deadline) {
       const what =
         found.kind === "none"
           ? `no ${PACKAGE} endpoint is running${reason.delegated ? " for this delegated run" : ""}`

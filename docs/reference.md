@@ -299,7 +299,7 @@ Unless it must reinstall `node_modules`, `script/setup` leaves a loaded LaunchAg
 
 Setup reports current code only when the loaded program and arguments match this checkout's service configuration, the plist and `launchctl print` both show `KeepAlive` enabled, and the supervisor is running. A worker on the configured port must answer `/status` with this checkout, state folder, and code digest. The worker must be a child of that supervisor and must not be draining.
 
-Ordinary setup makes this check again after sign-in. It does not wait for the replacement. If readiness is unconfirmed, setup names the failed check and exits nonzero. Run `script/setup --check` to read the state again without asking a worker to drain. If the loaded job belongs to another checkout and uses a different port, ordinary setup uses the on-demand path for this checkout.
+Ordinary setup makes this check again after sign-in. When the old worker has agreed to leave and nothing answers on the port yet, setup looks again for up to 15 seconds, the limit for a start. If readiness is unconfirmed, setup names the failed check and exits nonzero. Run `script/setup --check` to read the state again without asking a worker to drain. If the loaded job belongs to another checkout and uses a different port, ordinary setup uses the on-demand path for this checkout.
 
 Another checkout's plist reserves its port, even if launchd has not loaded the job. Ordinary setup leaves the endpoint on that port alone and reports the conflict.
 
@@ -339,13 +339,13 @@ Neither kind of Pi takes a lock, starts a process, asks an endpoint to exit, hol
 - It writes no shared usage files.
 - A delegated Pi also sends `x-pi-delegated: 1` on model requests, so the endpoint never saves or resumes a Claude session for it.
 
-When no endpoint answers, the request fails with one error, such as:
+When no endpoint answers within 15 seconds, the request fails with one error, such as:
 
 ```text
 no pi-claude-sub endpoint is running for this delegated run, and a delegated run (PI_DELEGATED_RUN=1) never starts or replaces one; start it with '/path/to/pi-claude-sub/script/setup' --start-endpoint
 ```
 
-A Pi with an unwritable state folder gets an error naming that folder and the system's code, such as `EACCES`. If the endpoint writes another state folder, the error names the port setting. Both kinds of Pi wait up to 15 seconds for a listener that has not answered yet. A launcher can [fetch and copy the saved model list](for-package-authors.md#model-lists-for-delegated-runs) without access to the state folder.
+A Pi with an unwritable state folder gets an error naming that folder and the system's code, such as `EACCES`. If the endpoint writes another state folder, the error names the port setting. Both kinds of Pi wait up to 15 seconds for an endpoint that does not answer yet, also when nothing listens on the port. During an update, the port is closed for a moment between the old endpoint and the new one. A launcher can [fetch and copy the saved model list](for-package-authors.md#model-lists-for-delegated-runs) without access to the state folder.
 
 ### What the endpoint keeps of its start
 

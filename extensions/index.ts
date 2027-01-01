@@ -475,21 +475,38 @@ function forwardAbort(outer: AbortSignal | undefined, controller: AbortControlle
   };
 }
 
-/** Wrap a stream's iterator so leaving the loop early detaches the caller's signal and aborts the inner request. */
+/** Wrap a stream's iterator so leaving the loop early detaches the caller's signal and aborts the inner request. A
+ * reader can also close it while its own read still waits. The request ends first then, because the inner iterator
+ * closes only after that read has settled. */
 function wrapStreamIterator(stream: AssistantMessageEventStream, onLeave: () => void): void {
   const raw = stream[Symbol.asyncIterator].bind(stream);
-  stream[Symbol.asyncIterator] = async function* () {
-    const iter = raw();
-    try {
-      while (true) {
-        const step = await iter.next();
-        if (step.done) return;
-        yield step.value;
-      }
-    } finally {
-      onLeave();
-      await iter.return?.();
-    }
+  stream[Symbol.asyncIterator] = () => {
+    const inner = raw();
+    let left = false;
+    const leave = () => {
+      if (!left) onLeave();
+      left = true;
+    };
+    const over = { done: true as const, value: undefined };
+    return {
+      async next() {
+        if (left) return over;
+        try {
+          const step = await inner.next();
+          if (!left && !step.done) return step;
+        } catch (error) {
+          leave();
+          throw error;
+        }
+        leave();
+        return over;
+      },
+      async return() {
+        leave();
+        await inner.return?.();
+        return over;
+      },
+    };
   };
 }
 

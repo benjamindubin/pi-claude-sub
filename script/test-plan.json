@@ -56,6 +56,7 @@
         "tests.core.test_endpoint.ProgressTest",
         "tests.core.test_endpoint.ReceiptOrderTest",
         "tests.core.test_endpoint.ReplayPagingTest",
+        "tests.core.test_endpoint.ResumeFailedTest",
         "tests.core.test_endpoint.RewrittenHistoryTest",
         "tests.core.test_endpoint.RoutesTest",
         "tests.core.test_endpoint.SessionRootTest",
@@ -237,7 +238,7 @@
         "python3",
         "-B"
       ],
-      "expect": 546
+      "expect": 549
     },
     {
       "name": "unit-py",

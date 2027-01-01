@@ -30,6 +30,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+from tests.core.fake_endpoint import RESUME_ERROR
 from tests.core.support import ENV_PREFIX, HERE, ROOT, TOOLS, WIRE, Endpoint, Response, bound, pid_alive, user
 from tests.core.temp_folders import socket_folder, temp_folder
 
@@ -850,6 +851,44 @@ class OneShotTest(unittest.TestCase):
             self.assertEqual(len(unbound), 1, "the one-shot summary session is still running")
             summary.join(60)
             self.assertEqual(results["summary"].text, "DONE")
+
+
+class ResumeFailedTest(unittest.TestCase):
+    """A connector can resume a saved conversation. When that fails, Pi gets an answer or an error, in every order."""
+
+    def test_a_resume_that_fails_before_output_gives_one_fresh_session_in_the_same_response(self) -> None:
+        for way in ("raise", "queue"):
+            with self.subTest(way=way), Endpoint() as endpoint:
+                endpoint.log.with_suffix(".resume").write_text(way)
+                answer = endpoint.messages([user("CMD:ECHO")], headers=bound("c1", 1))
+                self.assertEqual(answer.text, "ECHO", answer.error)
+                self.assertEqual(len(endpoint.prompts()), 1, "one fresh session")
+
+    def test_a_second_failure_in_the_same_response_reaches_pi_as_an_error(self) -> None:
+        for way in ("raise", "queue"):
+            with self.subTest(way=way), Endpoint() as endpoint:
+                endpoint.log.with_suffix(".resume").write_text(f"{way}\n{way}")
+                answer = endpoint.messages([user("CMD:ECHO")], headers=bound("c1", 1))
+                self.assertIn(RESUME_ERROR, str(answer.error))
+                self.assertEqual(endpoint.prompts(), [], "no third session")
+                self.assertEqual(endpoint.status()["sessions"], [])
+
+    def test_a_resume_that_fails_after_its_tool_call_reaches_pi_as_an_error_and_ends_the_session(self) -> None:
+        with Endpoint() as endpoint:
+            endpoint.log.with_suffix(".resume").write_text("after-call")
+            question = user('CMD:TOOL read {"path": "a"}')
+            first = endpoint.messages([question], tools=TOOLS, headers=bound("c1", 1))
+            self.assertEqual(first.stop_reason, "tool_use", first.error)
+            call = first.tool_uses[0]
+            result = {"type": "tool_result", "tool_use_id": call["id"], "content": "AAA"}
+            history = [
+                question,
+                {"role": "assistant", "content": [{**call, "input": {"path": "a"}}]},
+                {"role": "user", "content": [result]},
+            ]
+            second = endpoint.messages(history, tools=TOOLS, headers=bound("c1", 2))
+            self.assertIn(RESUME_ERROR, str(second.error))
+            self.assertEqual(endpoint.status()["sessions"], [])
 
 
 class CompactionTest(unittest.TestCase):

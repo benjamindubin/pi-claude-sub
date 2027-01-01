@@ -101,8 +101,9 @@ exactly a one-shot provider's. Steering below is used by connectors that set it:
     endpoint started with `PI_DELEGATED_RUN=1` marks every request delegated) on `Session.delegated`.
     When a later-turn session ends a turn cleanly, the core calls `Connector.turn_finished(session, accepted)`.
     A connector whose resumed session fails before sending any output to Pi may raise `ResumeFailed`
-    or queue `("resume-failed", reason)` so `Provider.messages` starts one fresh fallback session
-    (`Session.no_resume = True`) in the same response.
+    or queue `("resume-failed", reason)` so `Provider.handle` starts one fresh fallback session
+    (`Session.no_resume = True`) in the same response. A resumed session that fails after it handed
+    Pi a tool call, or in a later turn, ends with an error.
   * Lifetime. Pi renews owned sessions through POST /_pi/instance/<instance>/v1/conversation/heartbeat every 15
     minutes. Bound sessions expire only after 24 hours without owner contact; the configured
     idle timeout applies to unbound clients.
@@ -5404,7 +5405,7 @@ class Provider:
                 # controls or history changed, so they can serve no further request.
                 self._end_conversation(conversation, "superseded", except_session=session)
             try:
-                self._pump(session, out, messages)
+                self._pump(session, out, messages, fallback=True)
             except ResumeFailed as exc:
                 session.close("resume-failed", str(exc))
                 if not no_resume:
@@ -5422,11 +5423,15 @@ class Provider:
             if b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str) and b["tool_use_id"]
         }
 
-    def _pump(self, session: Session, out: Sse, messages: list[Any]) -> None:
+    def _pump(self, session: Session, out: Sse, messages: list[Any], *, fallback: bool = False) -> None:
+        """Stream a session's output to Pi. With `fallback`, the caller meets `ResumeFailed` with a fresh session."""
         try:
             session.pump(out, messages)
-        except ResumeFailed:
-            raise
+        except ResumeFailed as exc:
+            if fallback:
+                raise
+            session.error(out, str(exc))
+            session.close("resume-failed", str(exc))
         except OSError:
             session.close("client-disconnected")
         except ProviderError as exc:

@@ -993,7 +993,7 @@ async function check(update) {
     }
   }
   // Sign-in can outlast the swap. Read the port and job again after it finishes.
-  const observed = platform() === "darwin" ? await observeService() : null;
+  const observed = platform() === "darwin" ? await observeReplacement(update?.serviceHandoff) : null;
   if (observed) {
     report.push(serviceLine(observed, update?.requireService, update?.serviceHandoff));
     if (observed.result !== "current" && (observed.result !== "onDemand" || update?.requireService)) ok = false;
@@ -2390,6 +2390,18 @@ const serviceProofMessages = {
   draining: MESSAGES.setupServiceDraining,
   outdated: MESSAGES.setupServiceNeedsRestart,
 };
+
+/** The service as it is now. Once a worker has agreed to leave, nothing answers on the port until its replacement
+ * listens. That takes a moment, so setup looks again until then, within the start path's own limit.
+ * @param {"accepted" | "unconfirmed" | "delegated"} [handoff] */
+async function observeReplacement(handoff) {
+  const deadline = Date.now() + shared.START_TIMEOUT_MS;
+  for (;;) {
+    const now = await observeService();
+    if (handoff !== "accepted" || now.result !== "noStatus" || Date.now() >= deadline) return now;
+    await shared.sleep(200);
+  }
+}
 
 /** @param {Awaited<ReturnType<typeof observeService>>} now
  * @param {"accepted" | "unconfirmed" | "delegated"} [handoff] */

@@ -40,6 +40,8 @@ Both keep their state in the world folder FAKE_LAUNCHD_WORLD names:
   instance at once and reports the checkout's current `code_digest()` with `draining: false`. Once.
 - `drop-port-on-drain`: when the service endpoint receives a drain with `release_port: true`, it replies 200 and closes
   its listening socket at once (simulating the brief handoff gap before the replacement binds). Once.
+- `late-on-drain`: like `drop-port-on-drain`, but the replacement comes: it takes the port with a new instance and the
+  checkout's current code once setup has asked launchctl about the job twice since the port closed. Once.
 - `foreign-on-drain`: when the service endpoint receives a drain with `release_port: true`, it replies 200 and then
   answers `/status` as a foreign server (`{"package": "other-service"}`), simulating another server taking the port
   during handoff. Once.
@@ -315,6 +317,11 @@ def endpoint(args: list[str]) -> int:
     missing_instance = (world() / "missing-instance").exists()
     current: dict[str, Any] = {"instance": secrets.token_hex(16), "code": initial_code, "foreign": False}
     lock = threading.Lock()
+    prints_at_close: list[int] = []
+
+    def prints() -> int:
+        return sum(line.startswith("print ") for line in (world() / "calls").read_text().splitlines())
+
     drained_at: list[float] = [time.monotonic()] if (world() / "already-draining").exists() else []
     seconds: list[threading.Thread] = []
 
@@ -409,6 +416,10 @@ def endpoint(args: list[str]) -> int:
             elif taken(world() / "drop-port-on-drain"):
                 server.server_close()
                 return True
+            elif taken(world() / "late-on-drain"):
+                server.shutdown()
+                server.server_close()
+                prints_at_close.append(prints())
             return False
 
         def do_POST(self) -> None:
@@ -476,6 +487,11 @@ def endpoint(args: list[str]) -> int:
     if not service:
         threading.Thread(target=exit_when_drained, daemon=True).start()
     server.serve_forever()
+    while not prints_at_close or prints() < prints_at_close[0] + 2:
+        time.sleep(0.02)
+    current.update(instance=secrets.token_hex(16), code=provider_core.code_digest())
+    drained_at.clear()
+    EndpointServer(("127.0.0.1", port), Handler).serve_forever()
     return 0
 
 

@@ -9,6 +9,9 @@ reading, and `<log>.overage-at-handoff`, which makes the connector see overage b
 next tool call, and `<log>.refuse-at-start`, which makes the connector refuse a request that forbids overage as it
 starts the CLI, before the first prompt, and `<log>.paid`, `{"model": ID or null, "limit": NAME, "resetAt": TIME}`,
 the used-up limit that makes that model's requests (every model's when null) run on paid credits.
+`<log>.resume` makes each CLI start take its next line, as a connector that resumes saved conversations would meet it:
+`raise` and `queue` are a resume that fails before any output, told in the connector's two ways, and `after-call` is
+one that hands Pi a tool call and fails when the result is there.
 FAKE_NO_ATTESTATION=1 leaves out the /status field that says the endpoint enforces X-Pi-Subscription-No-Overage.
 The connector uses the core's defaults wherever it can, so the tests exercise the core, not a CLI's wiring.
 """
@@ -20,6 +23,7 @@ import os
 import subprocess
 import sys
 import threading
+from collections.abc import Iterable, Iterator
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -39,6 +43,32 @@ FAKE_CLI = HERE / "fake_cli.py"
 
 def entry(model_id: str) -> dict[str, Any]:
     return {"id": model_id, "name": "Fake model", "contextWindow": 100_000, "maxTokens": 1000}
+
+
+RESUME_ERROR = "the saved conversation is gone"
+
+
+def next_resume(path: Path) -> str | None:
+    """The next line of a `<log>.resume` file, taken from it; None when there is none left."""
+    if not path.is_file():
+        return None
+    first, *rest = path.read_text().split()
+    if rest:
+        path.write_text("\n".join(rest))
+    else:
+        path.unlink()
+    return first
+
+
+def cli_events(session: Session, lines: Iterable[bytes]) -> Iterator[dict[str, Any]]:
+    """The CLI's events. An `after-call` resume fails at a tool turn's second model request, which begins with the
+    call's result."""
+    for raw in lines:
+        event = json.loads(raw)
+        if session.extra.get("resume_fails_after_call") and str(event.get("id", "")).endswith("-b"):
+            session.queue.put(("resume-failed", RESUME_ERROR))
+            return
+        yield event
 
 
 class FakeConnector(Connector):
@@ -152,6 +182,14 @@ class FakeConnector(Connector):
     def start(self, session: Session, body: dict[str, Any], launch: dict[str, Any], bridge: Any) -> None:
         if session.no_overage and Path(launch["log"]).with_suffix(".refuse-at-start").is_file():
             raise provider_core.NoOverageRefused("noOveragePossible")
+        resume = next_resume(Path(launch["log"]).with_suffix(".resume"))
+        if resume == "raise":
+            raise provider_core.ResumeFailed(RESUME_ERROR)
+        session.resuming = resume is not None
+        if resume == "queue":
+            session.queue.put(("resume-failed", RESUME_ERROR))
+            return
+        session.extra["resume_fails_after_call"] = resume == "after-call"
         argv = [sys.executable, str(FAKE_CLI), launch["log"]]
         if bridge is not None:
             argv += ["--mcp", sys.executable, *self.bridge_args(bridge.tools_file, bridge.socket_path)]
@@ -183,8 +221,7 @@ class FakeConnector(Connector):
         proc = session.proc
         if proc is None or proc.stdout is None:
             return
-        for raw in proc.stdout:
-            event = json.loads(raw)
+        for event in cli_events(session, proc.stdout):
             kind = event.get("type")
             if kind == "text":
                 session.queue.put(("text", event["text"]))

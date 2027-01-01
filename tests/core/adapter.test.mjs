@@ -637,6 +637,29 @@ test("normal, error, aborted, and early-abandoned requests leave no abort listen
     assert.equal(getEventListeners(shared.signal, "abort").length, baseListeners, "early exit leaked listeners");
     assert.equal(await collectContext(ref, control, t.signal), true, "early exit retained context");
   }
+
+  // 5. Reader closes a held stream while it still waits for the next event
+  {
+    const { ref, control, stream } = startTracked("HOLD-CLEANUP-PENDING", {
+      sessionId: "conversation-1",
+      signal: shared.signal,
+    });
+    const reader = stream[Symbol.asyncIterator]();
+    await reader.next();
+    /** @type {string[]} */
+    const settled = [];
+    const waiting = reader.next().then((/** @type {any} */ step) => settled.push(`next ${step.done}`));
+    const closing = reader.return?.().then((/** @type {any} */ step) => settled.push(`return ${step.done}`));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+      getEventListeners(shared.signal, "abort").length,
+      baseListeners,
+      "closing during a pending read kept the listeners",
+    );
+    await Promise.all([waiting, closing]);
+    assert.deepEqual(settled.sort(), ["next true", "return true"]);
+    assert.equal(await collectContext(ref, control, t.signal), true, "closing during a pending read retained context");
+  }
   await provider.refreshModels({ signal: shared.signal });
   assert.equal(getEventListeners(shared.signal, "abort").length, baseListeners, "refreshModels leaked listeners");
 });
