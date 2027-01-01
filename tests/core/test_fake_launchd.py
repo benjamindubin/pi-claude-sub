@@ -29,13 +29,11 @@ class FakeLaunchdEndsTest(unittest.TestCase):
                 wanted = 1 if command == "endpoint" else 2  # the supervisor has a child of its own
                 log = world / "endpoints"
                 pids: list[int] = []
-                deadline = time.monotonic() + 20
-                while len(pids) < wanted and time.monotonic() < deadline:
+                while len(pids) < wanted:
+                    self.assertIsNone(started.poll(), "it ended before all of its processes had started")
                     time.sleep(0.02)
                     pids = [int(line) for line in log.read_text().split()] if log.exists() else []
-                self.assertEqual(len(pids), wanted)
                 shutil.rmtree(world)
-                self.assertEqual(started.wait(20), 0)
-                while any(map(pid_alive, pids)) and time.monotonic() < deadline:
+                self.assertEqual(started.wait(), 0)
+                while any(map(pid_alive, pids)):
                     time.sleep(0.02)
-                self.assertEqual([pid for pid in pids if pid_alive(pid)], [])

@@ -145,9 +145,9 @@ export function keepsVariable(name: string, value: string | undefined): value is
 /**
  * The environment an endpoint starts with. An ordinary session's is `endpointEnvironment`. In a delegated run, only
  * setup starts one (`notOwner`), and other sessions use it after the run. So it keeps the variables of `keepsVariable`
- * and the account's name and shell, which launchd gives its own jobs, and no folder that the launcher removes with the
- * run: it gets the user's own temporary folder and Pi folder instead. A run can also start an endpoint with a state
- * folder of its own in those folders. No other session uses that one, so it keeps what it is given.
+ * and the account's name and shell, which launchd gives its own jobs, and no place that goes with the folders that the
+ * launcher removes after the run: it gets the user's own temporary folder and Pi folder instead. An endpoint whose state
+ * folder is in those folders keeps what it is given.
  */
 export function startEnvironment(
   environment: Record<string, string | undefined> = process.env,
@@ -155,20 +155,30 @@ export function startEnvironment(
   const decided = endpointEnvironment(environment);
   if (environment[DELEGATED_VARIABLE] !== "1") return decided;
   const folders = (environment.PI_DELEGATED_RUN_OWN_FOLDERS ?? "").split(delimiter).filter(isAbsolute).map(realPath);
-  const ofTheRun = (path: string | undefined): boolean => {
-    if (!path || !isAbsolute(path)) return false;
-    const real = realPath(path);
-    return folders.some((folder) => real === folder || real.startsWith(`${folder}/`));
-  };
-  if (ofTheRun(decided[`${ENV}_STATE_DIR`])) return decided;
+  /** Whether the way to `path`, as it is spelled, leads through one of the run's folders. */
+  const leadsThrough = (path: string): boolean =>
+    folders.includes(realPath(path)) || (dirname(path) !== path && leadsThrough(dirname(path)));
+  // A link in the run's folders goes with them, wherever it leads.
+  const ofTheRun = (path: string | undefined): boolean =>
+    path !== undefined && isAbsolute(path) && (leadsThrough(resolve(path)) || leadsThrough(realPath(path)));
+  const state = realPath(String(decided[`${ENV}_STATE_DIR`]));
+  if (leadsThrough(state)) return decided;
   const kept: Record<string, string | undefined> = Object.fromEntries(
     Object.entries(decided).filter(
       ([name, value]) =>
         (keepsVariable(name, value) || ["USER", "LOGNAME", "SHELL"].includes(name)) && !ofTheRun(value),
     ),
   );
-  const path = decided.PATH?.split(delimiter).filter((entry) => !ofTheRun(entry));
-  kept.PATH = absolutePath(path?.join(delimiter));
+  if (ofTheRun(decided[`${ENV}_STATE_DIR`])) kept[`${ENV}_STATE_DIR`] = state;
+  const withoutTheRun = (list: string | undefined): string | undefined =>
+    list
+      ?.split(delimiter)
+      .filter((entry) => !ofTheRun(entry))
+      .join(delimiter);
+  kept.PATH = absolutePath(withoutTheRun(decided.PATH));
+  // An empty list means no file. When every entry went with the run, the variable is left out, and the usual files count.
+  const signInList = decided[`${ENV}_SIGN_IN_FILES`];
+  kept[`${ENV}_SIGN_IN_FILES`] = signInList && (withoutTheRun(signInList) || undefined);
   if (ofTheRun(decided.TMPDIR)) kept.TMPDIR = userTemporaryFolder();
   if (ofTheRun(decided.PI_CODING_AGENT_DIR)) kept.PI_CODING_AGENT_DIR = environment.PI_DELEGATED_REAL_PI_FOLDER;
   return kept;

@@ -34,6 +34,7 @@ const freePort = () =>
 const home = tempDir("bridge-start-command-");
 const state = join(home, "state");
 const calls = join(home, "calls");
+const serving = join(home, "serving");
 const catalog = join(state, "catalog", `${CONFIG.provider}.json`);
 const savedList = JSON.stringify({
   schema: `${CONFIG.schemaPrefix}.catalog.v1`,
@@ -42,7 +43,8 @@ const savedList = JSON.stringify({
 });
 const realPython = existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
 // The endpoint's Python: each call is recorded; "models --refresh" saves a model list as the CLI's answer would, and
-// everything else (serve) runs in the real Python. The variables of a serve are written to `served-<port>`.
+// everything else (serve) runs in the real Python. A serve writes its process id and port to `serving`, and its
+// variables to `served-<port>`.
 const python = join(home, "python");
 writeFileSync(
   python,
@@ -53,7 +55,10 @@ if [ "$2" = models ]; then
   printf '%s' '${savedList}' > "${catalog}"
   exit 0
 fi
-[ "$2" = serve ] && /usr/bin/env > "${home}/served-$4"
+if [ "$2" = serve ]; then
+  echo "$$ $4" >> "${serving}"
+  /usr/bin/env > "${home}/served-$4"
+fi
 exec "${realPython}" "$@"
 `,
   { mode: 0o755 },
@@ -140,13 +145,17 @@ const servedWith = (port) =>
 /** The parent of process `pid`, or null when it is not running. @param {number} pid */
 const parentOf = (pid) => parentPid(pid);
 
+/** The process id and the port of each endpoint that this file started. @returns {number[][]} */
+const started = () =>
+  (existsSync(serving) ? readFileSync(serving, "utf8").trim().split("\n") : []).map((line) =>
+    line.split(" ").map(Number),
+  );
+
 // The endpoint a test started outlives the command that started it. Stop it, and every process in its group, and wait
-// until none runs, before the file's folders are removed.
-const portOfRun = await freePort();
+// until none runs, before the file's folders are removed. Another file's endpoint may serve on the same port by now.
 beforeFolderRemoval(async () => {
-  for (const each of [port, portOfRun]) {
-    for (const pid of listMatchingPids(`serve --port ${each} `)) await stopProcess(pid, "the endpoint");
-  }
+  for (const [pid, each] of started())
+    if (listMatchingPids(`serve --port ${each} `).includes(pid)) await stopProcess(pid, "the endpoint");
 });
 
 test("with none running, it starts the real endpoint, saves a model list, and the endpoint outlives the command", async () => {
@@ -158,6 +167,7 @@ test("with none running, it starts the real endpoint, saves a model list, and th
   assert.ok(run.stdout.includes(String(port)), run.stdout);
   const status = /** @type {any} */ (await (await local.fetch(`http://127.0.0.1:${port}/status`)).json());
   assert.equal(status.package, CONFIG.package);
+  assert.deepEqual(started(), [[status.pid, port]], "the endpoint that the end of this file stops");
   assert.equal(
     servedWith(port).PWD,
     realpathSync(root),
@@ -203,6 +213,7 @@ test("started in a delegated run, it holds nothing of the run, and the next sess
   skip: process.platform !== "darwin",
 }, async () => {
   const before = count("serve");
+  const portOfRun = await freePort();
   const ofRun = tempDir("bridge-run-");
   const folders = { state: join(ofRun, "state"), temporary: join(ofRun, "tmp") };
   const piOfRun = join(folders.state, "pi");
@@ -231,6 +242,7 @@ test("started in a delegated run, it holds nothing of the run, and the next sess
   const url = `http://127.0.0.1:${portOfRun}/status`;
   const status = /** @type {any} */ (await (await local.fetch(url)).json());
   const served = servedWith(portOfRun);
+  assert.deepEqual(started().at(-1), [status.pid, portOfRun], "the endpoint that the end of this file stops");
   assert.deepEqual(
     Object.entries(served).filter(([, value]) => value.includes(ofRun)),
     [],
