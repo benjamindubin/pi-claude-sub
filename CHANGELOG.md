@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Claude can run several shell commands at the same time. Before, a second command waited until the first had finished. The new setting `parallelTools` names the tools whose calls may run together and starts with `["bash"]`. Edits still run one at a time. See [Calls that run together](docs/reference.md#calls-that-run-together).
 - When two or more messages arrive together after a finished answer, the running Claude Code process now takes them as one turn, in order. Before, it took only a single message. With more, a new process started and got the whole conversation again as new tokens.
 - A delegated run no longer stops when its request falls into the moment between the old endpoint and the new one of an update. It now waits up to 15 seconds for the new one, as it did when it had seen the old one leave. The error that no endpoint is running comes after that wait. Before, it came at once.
 - `script/setup` no longer reports a failed install when the new background endpoint needs a few seconds to answer. It looks again for up to 15 seconds and still reports a replacement that never answers.

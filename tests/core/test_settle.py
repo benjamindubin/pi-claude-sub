@@ -16,12 +16,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "endpoint" / "core"
 import provider_core
 
 
-def timed_stream(endpoint: Endpoint, prompt: str) -> tuple[list[str], float]:
+def timed_stream(endpoint: Endpoint, prompt: str, conversation: str = "c1") -> tuple[list[str], float]:
     """The tool names one response hands Pi, and the seconds from its last tool call's end to the response's end."""
     body = {"model": "fake-model", "stream": True, "max_tokens": 1000, "messages": [user(prompt)], "tools": TOOLS}
     conn = endpoint.connection(60)
     path = f"/_pi/instance/{endpoint.status()['instance']}/v1/messages"
-    conn.request("POST", path, json.dumps(body), {"content-type": "application/json", **bound("c1", 1)})
+    conn.request("POST", path, json.dumps(body), {"content-type": "application/json", **bound(conversation, 1)})
     response = conn.getresponse()
     names: list[str] = []
     name, last_call, ended = "", 0.0, 0.0
@@ -149,6 +149,21 @@ class SettleTest(unittest.TestCase):
             self.assertEqual(names, ["read"])
             self.assertGreaterEqual(gap, 0.0)
             self.assertLess(gap, 0.15, f"the response waited {gap:.3f} s after a read under concurrent_calls='none'")
+
+    def test_after_a_call_to_a_tool_that_the_connector_lets_run_together_the_response_waits_too(self) -> None:
+        with Endpoint(env={"FAKE_PARALLEL_TOOLS": "bash"}) as endpoint:
+            names, gap = timed_stream(endpoint, "CMD:TOOL bash {}")
+            self.assertEqual(names, ["bash"])
+            self.assertGreaterEqual(gap, 0.25, f"the response waited only {gap:.3f} s after a shell call")
+            _names, gap = timed_stream(endpoint, "CMD:TOOL edit {}", "c2")
+            self.assertLess(gap, 0.15, f"the response waited {gap:.3f} s after an edit")
+
+    def test_the_cli_learns_which_tools_may_run_together(self) -> None:
+        reads = ["read", "grep", "find", "ls"]
+        for added, marked in (("", reads), ("bash,web_search", [*reads, "bash"])):
+            with self.subTest(added=added), Endpoint(env={"FAKE_PARALLEL_TOOLS": added}) as endpoint:
+                answer = endpoint.messages([user("CMD:PARALLEL")], tools=TOOLS)
+                self.assertEqual(json.loads(answer.text), marked)
 
     def test_parallel_reads_reach_pi_in_one_response(self) -> None:
         with Endpoint() as endpoint:

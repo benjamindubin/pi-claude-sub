@@ -92,6 +92,12 @@ Claude Code saves a long tool result to a file and gives Claude the file's path 
 
 The bridge declares 60,000 characters for every tool, in the tool's `anthropic/maxResultSizeChars` metadata. What Pi has shortened reaches Claude whole, and a larger result still goes to a file. With session persistence off, the endpoint removes the file when the conversation's Claude Code process ends. When [`resumeSessions`](settings.md#the-settings-file) is `true`, large tool results stay on disk with the saved session under `~/.claude/projects/`.
 
+## Calls that run together
+
+Claude Code runs the tool calls of one step together only when each tool carries the annotation `readOnlyHint`. It runs every other call alone. The endpoint sets this annotation on Pi's `read`, `grep`, `find` and `ls`, and on the tools that [`parallelTools`](settings.md#the-settings-file) names, which is the shell by default. Here, the annotation decides only what runs together. Claude Code may call every tool that Pi offers and no other, with or without it.
+
+The annotation is not part of what a saved session must match, so a change to `parallelTools` still lets Claude Code resume it.
+
 ## At a limit
 
 When Claude Code refuses a request because a limit of your plan is used up, the bridge ends the turn with an error. Pi does not retry it. The message says which limit, when it resets if Claude Code says, what became of usage credits, and then Claude Code's own words with credentials removed. For example:

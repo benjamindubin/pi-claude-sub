@@ -30,7 +30,7 @@ import provider_core  # noqa: E402
 from provider_core import ProviderError  # noqa: E402
 from usage_files import account_id  # noqa: E402
 
-from tests.core.support import ENV_PREFIX, process_state  # noqa: E402
+from tests.core.support import ENV_PREFIX, TOOLS, process_state  # noqa: E402
 from tests.core.temp_folders import temp_folder  # noqa: E402
 from tests.core.test_setup import SetupFixture, script  # noqa: E402
 
@@ -2337,6 +2337,37 @@ class ConcurrentCallsTest(unittest.TestCase):
         connector = claude_connector.ClaudeConnector()
         self.assertEqual(provider_core.settle_seconds(["edit"], connector), 0.0)
         self.assertEqual(provider_core.settle_seconds(["read"], connector), provider_core.SETTLE_SECONDS)
+
+    def test_shell_calls_may_run_together_and_the_settings_file_names_the_tools(self) -> None:
+        folder = temp_folder(self, "parallel-")
+        settings = folder / f"{provider_core.PACKAGE}.json"
+        connector = claude_connector.ClaudeConnector()
+        with mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(folder)}):
+            self.assertEqual(connector.more_parallel_tools(), {"bash"}, "no settings file")
+            for saved, tools in (
+                ({"docsTrim": True}, {"bash"}),
+                ({"parallelTools": []}, set()),
+                ({"parallelTools": ["bash", "web_search"]}, {"bash", "web_search"}),
+                ({"parallelTools": "web_search"}, {"bash"}),
+                ({"parallelTools": ["web_search", 1]}, {"bash"}),
+                ({"parallelTools": None}, {"bash"}),
+            ):
+                with self.subTest(saved=saved):
+                    settings.write_text(json.dumps(saved))
+                    self.assertEqual(connector.more_parallel_tools(), tools)
+
+    def test_a_changed_parallel_tools_setting_keeps_what_a_conversation_is_bound_to(self) -> None:
+        folder = temp_folder(self, "parallel-")
+        settings = folder / f"{provider_core.PACKAGE}.json"
+        body = {"model": "claude-haiku-5-5", "tools": TOOLS}
+        with mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(folder)}):
+            controls = []
+            for tools in ([], ["bash", "edit"]):
+                settings.write_text(json.dumps({"parallelTools": tools}))
+                controls.append(claude_connector.ClaudeConnector().request_controls(body))
+            self.assertEqual(controls[0], controls[1])
+            marked = [t["name"] for t in controls[1]["tools"] if "annotations" in t]
+            self.assertEqual(marked, ["read", "grep", "find", "ls"], "the marks saved sessions were matched with")
 
 
 class ImageDeliveryParityTest(WorkerTestCase):

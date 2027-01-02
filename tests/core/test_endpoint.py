@@ -153,7 +153,7 @@ class SessionRootTest(unittest.TestCase):
                 calls += 1
                 root.mkdir(mode=0o700, exist_ok=True)
 
-        class FakeConnector:
+        class FakeConnector(provider_core.Connector):
             session_prefix = "s-"
             receipt_schema = "test.receipt"
             provider_id = "test"
@@ -179,7 +179,7 @@ class SessionRootTest(unittest.TestCase):
         with mock.patch("provider_core.tempfile.mkdtemp", side_effect=racing_make_temp):
             session = provider_core.Session(
                 FakeProvider(),  # type: ignore[arg-type]
-                FakeConnector(),  # type: ignore[arg-type]
+                FakeConnector(),
                 {"model": "m", "messages": []},
                 {"selector": "m", "identity": "m"},
                 {"auth": "test"},
