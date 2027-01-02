@@ -964,6 +964,9 @@ async function check(update) {
     bad(`"usageRefreshSeconds" must be a non-negative integer in ${settingsPath()}.`);
   if (settings && "allowPaidCredits" in settings && typeof settings.allowPaidCredits !== "boolean")
     bad(formatMessage("setupAllowPaidCreditsInvalid", { path: settingsPath() }));
+  const together = settings?.parallelTools;
+  if (together !== undefined && !(Array.isArray(together) && together.every((name) => typeof name === "string")))
+    bad(formatMessage("setupParallelToolsInvalid", { path: settingsPath() }));
   if (settings && "loginExpiryWarnDays" in settings && wholeSetting(settings.loginExpiryWarnDays) === null)
     report.push(
       `note: ${formatMessage("setupLoginExpiryWarnDaysInvalid", { path: settingsPath(), defaultDays: String(DEFAULT_LOGIN_EXPIRY_WARN_DAYS) })}`,

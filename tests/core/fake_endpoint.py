@@ -179,6 +179,9 @@ class FakeConnector(Connector):
     def replay_tool_name(self, name: str) -> str:
         return f"the tool fake__{name}"
 
+    def more_parallel_tools(self) -> frozenset[str]:
+        return frozenset(filter(None, os.environ.get("FAKE_PARALLEL_TOOLS", "").split(",")))
+
     def start(self, session: Session, body: dict[str, Any], launch: dict[str, Any], bridge: Any) -> None:
         if session.no_overage and Path(launch["log"]).with_suffix(".refuse-at-start").is_file():
             raise provider_core.NoOverageRefused("noOveragePossible")
@@ -249,7 +252,8 @@ class FakeConnector(Connector):
 
 def connector_from_env() -> FakeConnector:
     """The fake connector, with long results in parts when FAKE_RESULT_PART_CHARS is set, a reload budget when
-    FAKE_REPLAY_BUDGET is set, and a concurrency mode when FAKE_CONCURRENT_CALLS is set."""
+    FAKE_REPLAY_BUDGET is set, and a concurrency mode when FAKE_CONCURRENT_CALLS is set. FAKE_PARALLEL_TOOLS names
+    more tools whose calls may run together, separated by commas."""
     connector = FakeConnector()
     if os.environ.get("FAKE_RESULT_PART_CHARS"):
         connector.result_part_chars = int(os.environ["FAKE_RESULT_PART_CHARS"])

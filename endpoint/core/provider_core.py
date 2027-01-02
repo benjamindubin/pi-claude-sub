@@ -928,25 +928,31 @@ def system_text(system: Any) -> str:
 
 
 # Pi's tools that only read. Marked read-only, so a CLI that honors MCP annotations runs
-# independent calls to them together, and runs each edit or shell command alone.
+# independent calls to them together, and every other call alone. A connector can add tools
+# (more_parallel_tools).
 READ_ONLY_TOOLS = frozenset({"read", "grep", "find", "ls"})
 
 
-def settle_seconds(handed: list[str], connector: Connector, complete: bool = False) -> float:
+def settle_seconds(
+    handed: list[str],
+    connector: Connector,
+    complete: bool = False,
+    parallel_tools: frozenset[str] = READ_ONLY_TOOLS,
+) -> float:
     """How long a response waits for more parallel calls after handing Pi the calls named `handed`.
 
     This is the one place that decides, from the connector's `concurrent_calls`. A CLI that never
     overlaps tool calls ("none") sends no second call until the first result returns, so end the
-    response at once after every call. A CLI that runs only calls to read-only tools together
+    response at once after every call. A CLI that runs only calls to `parallel_tools` together
     ("read-only") asks for no other call while a call to any other tool runs, so after such a call
-    nothing can arrive before this response ends: end it at once; after calls to read-only tools
+    nothing can arrive before this response ends: end it at once; after calls to `parallel_tools`
     only, wait SETTLE_SECONDS. A CLI that may run any calls together ("any") gets the wait after every
     call. When `complete` says Pi has every call the model request made, nothing more can arrive."""
     if not handed or complete:
         return 0.0
     if connector.concurrent_calls == "none":
         return 0.0
-    if connector.concurrent_calls == "read-only" and not all(name in READ_ONLY_TOOLS for name in handed):
+    if connector.concurrent_calls == "read-only" and not all(name in parallel_tools for name in handed):
         return 0.0
     return SETTLE_SECONDS
 
@@ -1206,9 +1212,14 @@ class Connector:
     # Requests that name a Pi conversation bind, supersede and cancel by it.
     conversation_control = False
     # Which calls the CLI may run at the same time (settle_seconds): "any", "read-only" for a CLI
-    # that runs only calls to READ_ONLY_TOOLS together and every other call alone, or "none" for a
-    # CLI that serializes every tool call.
+    # that runs only calls to tools marked read-only together and every other call alone, or "none"
+    # for a CLI that serializes every tool call. Marked are READ_ONLY_TOOLS and more_parallel_tools().
     concurrent_calls = "any"
+
+    def more_parallel_tools(self) -> frozenset[str]:
+        """Pi's tools, besides READ_ONLY_TOOLS, whose calls this CLI may run together. Read once for each session."""
+        return frozenset()
+
     # Outcomes after which the process is stopped before the held calls are released, so the
     # CLI cannot start another model request on the released (error) results.
     stop_before_release: tuple[Any, ...] = ()
@@ -2136,6 +2147,7 @@ class Session:
         # True while a resumed session is running its initial resumed turn before its first clean end_turn.
         self.resuming = False
         self.effort = request_effort(body)
+        self.parallel_tools = READ_ONLY_TOOLS | connector.more_parallel_tools()
         self.controls = self.connector.request_controls(body)
         self.model = model
         self.accepted: list[Any] | None = None  # rule 2: the messages the CLI holds, after a turn ends
@@ -2244,6 +2256,11 @@ class Session:
                 self.socket_path = socket_path
                 self.acceptor = threading.Thread(target=self._accept, args=(listener,), daemon=True)
                 self.acceptor.start()
+            # Marked here and not in request_tools: what may run together is no part of what a conversation is
+            # bound to, so a changed setting or an update keeps saved sessions.
+            for tool in tools:
+                if tool["name"] in self.parallel_tools:
+                    tool["annotations"] = {"readOnlyHint": True}
             tools_file = self.dir / "tools.json"
             listed = tools + ([RESULT_PART_TOOL_DEF] if self.connector.result_part_chars else [])
             tools_file.write_text(json.dumps(listed))
@@ -3868,7 +3885,7 @@ class Session:
                     handed_ids.add(call["id"])
                 pending = []
                 complete = bool(asked) and asked <= handed_ids
-                settle_until = moment + settle_seconds(handed_names, self.connector, complete)
+                settle_until = moment + settle_seconds(handed_names, self.connector, complete, self.parallel_tools)
             if handed and not pending and settle_until is not None and moment >= settle_until:
                 # Claim handoff against failure publication, before close can claim cleanup.
                 with self.lock:

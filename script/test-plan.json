@@ -238,7 +238,7 @@
         "python3",
         "-B"
       ],
-      "expect": 549
+      "expect": 552
     },
     {
       "name": "unit-py",
@@ -310,7 +310,7 @@
         "-B"
       ],
       "sandbox": true,
-      "expect": 230
+      "expect": 232
     },
     {
       "name": "unit-py-host",

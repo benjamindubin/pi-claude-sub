@@ -318,6 +318,16 @@ class ServiceTest(SetupFixture):
                 self.assertEqual(check.returncode == 0, valid, check.stdout)
                 self.assertEqual('"allowPaidCredits" must be true or false' in check.stdout, not valid)
 
+    def test_check_names_an_invalid_list_of_parallel_tools(self) -> None:
+        self.python_reads_usage()
+        settings = Path(self.env["PI_CODING_AGENT_DIR"]) / f"{CONFIG['package']}.json"
+        for value, valid in (([], True), (["bash", "web_search"], True), ("bash", False), (["bash", 1], False)):
+            with self.subTest(value=value):
+                settings.write_text(json.dumps({"docsTrim": True, "parallelTools": value}))
+                check = self.setup(self.free_port(), "--check")
+                self.assertEqual(check.returncode == 0, valid, check.stdout)
+                self.assertEqual('"parallelTools" must be a list of tool names' in check.stdout, not valid)
+
     def test_check_names_an_invalid_login_expiry_warn_days(self) -> None:
         self.python_reads_usage()
         settings = Path(self.env["PI_CODING_AGENT_DIR"]) / f"{CONFIG['package']}.json"

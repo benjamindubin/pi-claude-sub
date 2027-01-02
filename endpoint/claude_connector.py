@@ -471,6 +471,19 @@ def resume_sessions_enabled() -> bool:
     return read_object(agent_folder() / f"{provider_core.PACKAGE}.json").get("resumeSessions") is True
 
 
+DEFAULT_PARALLEL_TOOLS = frozenset({"bash"})
+
+
+def parallel_tools() -> frozenset[str]:
+    """Pi's tools, besides those that only read, whose calls Claude Code may run at the same time. `parallelTools` in
+    the settings file replaces the default, and [] turns it off. A value that is no list of names leaves the
+    default. Read once for each session."""
+    names = read_object(agent_folder() / f"{provider_core.PACKAGE}.json").get("parallelTools")
+    if isinstance(names, list) and all(isinstance(name, str) for name in names):
+        return frozenset(names)
+    return DEFAULT_PARALLEL_TOOLS
+
+
 NO_RESUME_FALLBACK_OUTCOMES = (
     "billing-stop",
     "auth-failed",
@@ -1614,7 +1627,8 @@ class ClaudeConnector(Connector):
     steering = True
     conversation_control = True
     # Claude Code runs calls to tools marked readOnlyHint together and every other call alone, and asks
-    # for no other call until that one's result is back (core settle_seconds).
+    # for no other call until that one's result is back (core settle_seconds). The mark decides nothing
+    # else here: `dontAsk` with `allowedTools` already allows exactly Pi's tools.
     concurrent_calls = "read-only"
     # A canceled, superseded, replaced, abandoned or undelivered-steering session, and every
     # session of an endpoint that is stopping, is stopped before its held calls are released, so
@@ -1812,6 +1826,9 @@ class ClaudeConnector(Connector):
 
     def accepts(self, model_id: Any) -> bool:
         return accepts_model(model_id)
+
+    def more_parallel_tools(self) -> frozenset[str]:
+        return parallel_tools()
 
     def request_controls(self, body: dict[str, Any]) -> dict[str, Any]:
         controls = super().request_controls(body)

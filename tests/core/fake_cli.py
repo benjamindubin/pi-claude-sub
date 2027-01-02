@@ -13,6 +13,7 @@ A turn's command is the last `CMD:` in its prompt:
   CMD:TOOL NAME JSON    call Pi's tool NAME with arguments JSON, then text `GOT:<result text>` and the end
   CMD:SPLIT NAME JSON   the same, and the text belongs to the model request that made the call
   CMD:TOOLS N           call `read` N times at once, then text `GOT:<n results>` and the end
+  CMD:PARALLEL          text that is a JSON list of the tools marked as allowed to run together, then the end
   CMD:FILES             text that is how many files this program may open, then the end
   CMD:SLOW              wait 30 s, then end; meanwhile the process can be canceled
   CMD:DIE               exit 3 without ending the turn
@@ -63,7 +64,9 @@ class Mcp:
         self.lock = threading.Lock()
         threading.Thread(target=self.read, daemon=True).start()
         self.call("initialize", {"protocolVersion": "2024-11-05"})
-        self.tools = [t["name"] for t in self.call("tools/list", {})["tools"]]
+        listed = self.call("tools/list", {})["tools"]
+        self.tools = [t["name"] for t in listed]
+        self.parallel = [t["name"] for t in listed if (t.get("annotations") or {}).get("readOnlyHint") is True]
 
     def read(self) -> None:
         stdout = self.proc.stdout
@@ -229,6 +232,21 @@ def emit_tool_result(result: str) -> None:
     emit({"type": "text", "text": f"GOT:{result}"})
 
 
+def read_together(mcp: Mcp, n: int, turn: int) -> None:
+    emit({"type": "usage", "id": f"t{turn}-a", "usage": usage(1)})
+    results: list[str] = [""] * n
+
+    def one(i: int) -> None:
+        results[i] = tool_call(mcp, "read", {"path": f"f{i}"}, f"toolu_fake_{turn}_{i}")
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    emit({"type": "text", "text": f"GOT:{len(results)}"})
+
+
 def main(argv: list[str]) -> int:
     log = argv[1]
     mcp = Mcp(argv[argv.index("--mcp") + 1 :]) if "--mcp" in argv else None
@@ -246,6 +264,8 @@ def main(argv: list[str]) -> int:
         if command in SIMPLE:
             if SIMPLE[command](rest):
                 continue
+        elif command == "PARALLEL" and mcp is not None:
+            emit({"type": "text", "text": json.dumps(mcp.parallel)})
         elif command == "BADARGS" and mcp is not None:
             name, _, raw = rest.partition(" ")
             answer = mcp.call("tools/call", {"name": name, "arguments": json.loads(raw)})
@@ -263,19 +283,7 @@ def main(argv: list[str]) -> int:
             emit({"type": "usage", **(same if command == "SPLIT" else {"id": f"t{turn}-b", "usage": usage(2)})})
             emit_tool_result(result)
         elif command == "TOOLS" and mcp is not None:
-            n = int(rest or "2")
-            emit({"type": "usage", "id": f"t{turn}-a", "usage": usage(1)})
-            results: list[str] = [""] * n
-
-            def one(i: int, turn: int = turn, results: list[str] = results) -> None:
-                results[i] = tool_call(mcp, "read", {"path": f"f{i}"}, f"toolu_fake_{turn}_{i}")
-
-            threads = [threading.Thread(target=one, args=(i,)) for i in range(n)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-            emit({"type": "text", "text": f"GOT:{len(results)}"})
+            read_together(mcp, int(rest or "2"), turn)
         else:
             emit({"type": "text", "text": "DONE"})
         emit({"type": "end"})
